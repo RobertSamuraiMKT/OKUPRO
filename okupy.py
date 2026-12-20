@@ -4,13 +4,16 @@ import plotly.express as px
 import plotly.graph_objects as go
 from io import BytesIO
 import numpy as np
+import re, time
+import requests
+import xml.etree.ElementTree as ET
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
 from reportlab.lib.units import cm
 
-st.set_page_config(page_title="OKUPRO v8.0", layout="wide", page_icon="🏠")
+st.set_page_config(page_title="OKUPRO v9.0", layout="wide", page_icon="🏠")
 
 # ─── CSS personalizado ───────────────────────────────────────────────────────
 st.markdown("""
@@ -66,6 +69,72 @@ PRECIOS_BASE = {
     "Granada": {"venta": 2000, "alquiler": 10.5},
     "Santander": {"venta": 2200, "alquiler": 11.0},
 }
+
+
+# ─── 1b. BARCELONA: €/m² POR CÓDIGO POSTAL (RealAdvisor, pisos, jul-oct 2026) ──
+# Solo CP verificados. Un CP que no esté aquí usa el valor de ciudad y se marca "⚠️ CP sin dato".
+PRECIOS_CP = {
+    "08001": 4107, "08004": 4266, "08016": 3627, "08018": 5058, "08020": 3499,
+    "08023": 4399, "08027": 3848, "08031": 3574, "08033": 2092, "08040": 3301,
+    "08042": 2732,
+    # Badalona (pisos, RealAdvisor ago-2026)
+    "08914": 1860, "08918": 1881, "08917": 2357,
+    "08911": 3301, "08912": 3228, "08913": 2114, "08916": 2598,
+    # Santa Coloma de Gramenet
+    "08922": 2117, "08924": 2332,
+    # L'Hospitalet de Llobregat
+    "08906": 2574,
+    # Sabadell
+    "08201": 3081, "08206": 2252, "08208": 2154,
+    # Terrassa
+    "08221": 2682, "08222": 2318,
+}
+
+# Ciudades con barrios muy desiguales: si no hay CP en la tabla, se aplica este factor
+# conservador sobre la media del municipio (ajustable). Criterio: p. ej. Badalona 08914 = 0,81 de
+# la media; Nou Barris = 0,42. Es un juicio prudente, no un dato: mejor rellenar PRECIOS_CP.
+FACTOR_SIN_CP = {
+    "BARCELONA": 0.85, "BADALONA": 0.85, "SANTA COLOMA DE GRAMENET": 0.85,
+    "HOSPITALET DE LLOBREGAT": 0.85, "SABADELL": 0.90, "TERRASSA": 0.90,
+    "MATARÓ": 0.90, "SEVILLA": 0.90, "MURCIA": 0.90,
+}
+
+
+# ─── 1c. CATASTRO: dirección, CP y uso a partir de la referencia catastral ────
+CATASTRO_URL = ("https://ovc.catastro.meh.es/ovcservweb/OVCSWLocalizacionRC/"
+                "OVCCallejero.asmx/Consulta_DNPRC")
+
+@st.cache_data(ttl=60*60*24*30, show_spinner=False)
+def _catastro_raw(rc):
+    """Consulta pública y gratuita de la Sede del Catastro. Lanza excepción si falla (no se cachea)."""
+    r = requests.get(CATASTRO_URL, params={"Provincia": "", "Municipio": "", "RC": rc}, timeout=10)
+    r.raise_for_status()
+    time.sleep(0.3)  # cortesía con el servicio
+    return r.text
+
+def consultar_catastro(ref):
+    """Devuelve {'cp','direccion','uso','superficie','anio','varios'} o {} si no hay dato."""
+    ref = re.sub(r"\s+", "", str(ref or "")).upper()
+    if len(ref) < 14 or ref in ("NAN", "NONE"):
+        return {}
+    try:
+        txt = _catastro_raw(ref)
+        root = ET.fromstring(re.sub(r' xmlns="[^"]+"', "", txt, count=1))
+    except Exception:
+        return {}
+    def first(tag):
+        el = next(root.iter(tag), None)
+        return el.text.strip() if el is not None and el.text else ""
+    if next(root.iter("err"), None) is not None and not first("dp"):
+        return {}
+    cp = first("dp")
+    dire = " ".join(x for x in (first("tv") or first("cv"), first("nv"), first("pnp")) if x)
+    usos = [e.text.strip() for e in root.iter("luso") if e.text]
+    sup = first("sfc")
+    n_unidades = len(list(root.iter("rcdnp")))
+    return {"cp": cp, "direccion": dire, "uso": usos[0] if usos else "",
+            "superficie": float(sup) if sup.replace(".", "", 1).isdigit() else None,
+            "anio": first("ant"), "varios": n_unidades > 1}
 
 # ─── 2. MAPA CP → BARRIO ──────────────────────────────────────────────────────
 CP_BARRIOS = {
@@ -159,7 +228,7 @@ def calcular_precio_ofertado(precio):
 def obtener_tipo_inmueble(superficie):
     return "PISO" if superficie < 150 else "CASA"
 
-def obtener_precios_mercado(poblacion, tipo, superficie, precios_usuario=None):
+def obtener_precios_mercado(poblacion, tipo, superficie, precios_usuario=None, cp=None):
     fuente = precios_usuario if precios_usuario else PRECIOS_BASE
     base = fuente.get(poblacion, None)
     if base is None:
@@ -171,8 +240,16 @@ def obtener_precios_mercado(poblacion, tipo, superficie, precios_usuario=None):
                 break
     if base is None:
         return None  # Sin datos de mercado — se usará tasación si existe
+    _p = poblacion.strip().upper()
+    cpv = PRECIOS_CP.get(str(cp or "").strip())
+    if cpv and not precios_usuario:
+        r = cpv / base["venta"]
+        base = {"venta": cpv, "alquiler": round(base["alquiler"] * r, 2), "_cp": True}
+    elif _p in FACTOR_SIN_CP and not precios_usuario:
+        f = FACTOR_SIN_CP[_p]
+        base = {"venta": base["venta"] * f, "alquiler": round(base["alquiler"] * f, 2), "_cp": False, "_f": f}
     if tipo == "PISO":
-        return {"venta": base["venta"], "alquiler": base["alquiler"]}
+        return {"venta": base["venta"], "alquiler": base["alquiler"], "_cp": base.get("_cp", False), "_f": base.get("_f")}
     else:
         fv = 0.5 if superficie > 500 else 0.6 if superficie > 300 else 0.7
         fa = 0.6 if superficie > 500 else 0.7 if superficie > 300 else 0.8
@@ -388,6 +465,24 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
             ref_cat     = str(row.get(col_ref, "")) if col_ref else ""
             fase_sae    = str(row.get(col_fase_sae, "")) if col_fase_sae else ""
 
+            aviso_cat = ""
+            if USAR_CATASTRO and ref_cat and ref_cat != "nan":
+                cat = consultar_catastro(ref_cat)
+                if cat:
+                    if not cp or cp == "nan":
+                        cp = cat["cp"]
+                    if (not direccion or direccion == "nan") and cat["direccion"]:
+                        direccion = cat["direccion"]
+                    uso = cat["uso"].upper()
+                    if uso and "RESIDENCIAL" not in uso and "VIVIENDA" not in uso:
+                        aviso_cat = f"⚠️ Catastro: uso {cat['uso']} (no vivienda)"
+                    elif cat["varios"]:
+                        aviso_cat = "ℹ️ Referencia de finca con varias unidades: confirmar piso"
+                    if cat["superficie"] and superficie > 0 and abs(cat["superficie"] - superficie) / superficie > 0.25:
+                        aviso_cat += f" ⚠️ Superficie Catastro {cat['superficie']:.0f} m² vs {superficie:.0f} m²"
+                else:
+                    aviso_cat = "ℹ️ Catastro sin respuesta"
+
             if superficie <= 0 or precio_orig <= 0 or not municipio or municipio == "nan":
                 continue
 
@@ -398,14 +493,16 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
             precio_oferta  = calcular_precio_ofertado(precio_orig)
             descuento_pct  = round(calcular_descuento(precio_orig) * 100, 1)
 
-            mercado = obtener_precios_mercado(municipio, tipo, superficie, precios_usuario)
+            mercado = obtener_precios_mercado(municipio, tipo, superficie, precios_usuario, cp)
             if mercado is None:
                 # Sin datos de municipio — usar precio original como referencia
                 mercado = {"venta": precio_orig / superficie if superficie > 0 else 2000,
                            "alquiler": 10.0}
                 origen_precio = "⚠️ Estimado"
             else:
-                origen_precio = "✅ Base datos"
+                origen_precio = "✅ Base datos (CP)" if mercado.get("_cp") else "✅ Base datos"
+                if mercado.get("_f"):
+                    origen_precio = f"⚠️ Sin CP: media municipal ×{mercado['_f']} (zonas desiguales)"
 
             precio_mercado_total   = superficie * mercado["venta"]
             alquiler_mensual_bruto = superficie * mercado["alquiler"]
@@ -461,6 +558,8 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 "Precio oferta (€)": round(precio_oferta, 0),
                 "Precio mercado (€)": round(precio_mercado_total, 0),
                 "Origen precio": origen_precio,
+                "Aviso Catastro": aviso_cat,
+                "CP": cp,
                 "ROI Flip (%)": round(roi_flip * 100, 1),
                 "Rent. bruta (%)": round(rent_bruta * 100, 1),
                 "Cashflow mensual (€)": cf["cashflow_mensual"],
@@ -496,7 +595,7 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl)
     col_ref_cod = encontrar_columna(df, ["reference_code", "cod_fondo", "codigo fondo"])
     col_fondo   = encontrar_columna(df, ["portfolio", "cartera", "fondo", "cartera detalle"])
     col_mun     = encontrar_columna(df, ["municipality", "municipio", "ciudad", "localidad", "city"])
-    col_prov    = encontrar_columna(df, ["province", "provincia"])
+    col_prov    = encontrar_columna(df, ["provinc", "province", "provincia"])
     col_dir     = encontrar_columna(df, ["address", "direccion", "domicilio", "calle"])
     col_tipo    = encontrar_columna(df, ["asset_type", "tipo_inmueble", "tipo inmueble", "tipo"])
     col_sup     = encontrar_columna(df, ["surface", "superficie", "metros", "m2", "construidos"])
@@ -650,7 +749,7 @@ def generar_pdf_inmueble(row, modo_npl=False):
     styles = getSampleStyleSheet()
     story = []
 
-    version = "NPL" if modo_npl else "v8.0"
+    version = "NPL" if modo_npl else "v9.0"
     title_style = ParagraphStyle("title", fontSize=18, textColor=colors.HexColor("#1a1a2e"),
                                   spaceAfter=6, fontName="Helvetica-Bold")
     sub_style   = ParagraphStyle("sub", fontSize=11, textColor=colors.HexColor("#6c757d"), spaceAfter=16)
@@ -752,7 +851,7 @@ def generar_pdf_inmueble(row, modo_npl=False):
     story.append(Spacer(1, 0.5*cm))
     story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#dee2e6")))
     story.append(Spacer(1, 0.2*cm))
-    story.append(Paragraph("OKUPRO v8.0 · Uso exclusivamente informativo · No constituye asesoramiento financiero", footer_style))
+    story.append(Paragraph("OKUPRO v9.0 · Uso exclusivamente informativo · No constituye asesoramiento financiero", footer_style))
 
     doc.build(story)
     buf.seek(0)
@@ -761,6 +860,8 @@ def generar_pdf_inmueble(row, modo_npl=False):
 # ─── 11. SIDEBAR ──────────────────────────────────────────────────────────────
 st.sidebar.header("⚙️ Configuración")
 tipo_filtro = st.sidebar.radio("Tipo de inmueble:", ["Todos", "Solo pisos", "Solo casas"])
+USAR_CATASTRO = st.sidebar.checkbox("🏛️ Completar CP y dirección con Catastro (lento: ~0,5 s por inmueble)", value=False,
+                                    help="Consulta la Sede del Catastro con cada referencia catastral para sacar código postal, dirección y uso. Mejora el precio por zona.")
 top_n = st.sidebar.slider("Top resultados a mostrar", 10, 200, 50, step=5)
 
 st.sidebar.markdown("---")
@@ -807,7 +908,7 @@ solo_riesgo_bajo = st.sidebar.checkbox("Solo riesgo BAJO")
 solo_revisar     = st.sidebar.checkbox("Solo requieren revisión manual")
 
 # ─── 12. HEADER ───────────────────────────────────────────────────────────────
-st.title("🏠 OKUPRO v8.0")
+st.title("🏠 OKUPRO v9.0")
 st.subheader("Analizador de carteras inmobiliarias · Pisos ocupados · NPL · Banco Malo · SAREB")
 
 # ─── 13. CARGA PRINCIPAL ──────────────────────────────────────────────────────
@@ -1031,7 +1132,7 @@ if archivo is not None:
             st.download_button(
                 "📥 Descargar Excel NPL",
                 output.getvalue(),
-                f"ocupro_v8_npl_top{top_n}.xlsx",
+                f"ocupro_v9_npl_top{top_n}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
 
@@ -1232,7 +1333,7 @@ if archivo is not None:
             st.download_button(
                 "📥 Descargar Excel completo",
                 output.getvalue(),
-                "ocupro_v8_resultados.xlsx",
+                "ocupro_v9_resultados.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
 
@@ -1279,4 +1380,4 @@ else:
         """)
 
 st.markdown("---")
-st.caption("OKUPRO v8.0 · Modo NPL automático · Score NPL especializado · Ref. Catastral + Link Catastro · Deduplicación · Fase judicial")
+st.caption("OKUPRO v9.0 · Modo NPL automático · Score NPL especializado · Ref. Catastral + Link Catastro · Deduplicación · Fase judicial")
