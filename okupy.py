@@ -2466,9 +2466,11 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
             coste_viv = precio_obj + max(0.0, adj_esp - deuda)        # puja hasta la deuda sin pagar más que el precio del crédito
             desc_viv = round((1 - coste_viv / valor_ref) * 100, 1) if valor_ref > 0 else 0
             capital_desierta = round(max(0.0, 0.5 * base_tot - precio_obj), 0) if base_tot > 0 else float("nan")
-            segundo_rango = bool(col_lien) and any(_num(x) >= 2 for x in g[col_lien])
+            segundo_rango = (bool(col_lien) and any(_num(x) >= 2 for x in g[col_lien])) or senior > 0
             if segundo_rango:
-                avisos.append("Segunda hipoteca (lien 2): cobra después de la primera; verificar la deuda anterior")
+                avisos.append("Segunda hipoteca: cobra después de la primera; confirmar con el inversor si le interesa y verificar la deuda anterior")
+            _info_lien = bool(col_lien) or bool(col_senior)
+            txt_2h = "SÍ" if segundo_rango else ("NO" if _info_lien else "No informado")
             if deuda > valor_ref:
                 avisos.append("Deuda superior al valor: alto riesgo de subasta desierta (el acreedor tendría que adjudicarse el inmueble)")
             if base_tot > 0:
@@ -2511,10 +2513,6 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
                 # desempate: el score base se satura en 100; se suma el descuento de la vivienda y se restan cargas/riesgo
                 score = max(0.0, min(100.0, round(score * 0.85 + min(max(desc_viv, 0), 60) / 60 * 15
                                                   - (5 if post > 0 else 0) - (5 if deuda > valor_ref else 0), 1)))
-            if segundo_rango:
-                score = min(score, 50.0)
-            if deuda > 0 and deuda / valor_ref < 0.10 and not solo:
-                score = min(score, 50.0)          # deuda anormalmente baja: posible rango posterior
             if solo:
                 score = round(min(100.0, max(0.0, desc_real / 60 * 100)), 1)   # solo cuenta el descuento frente a mercado
                 avisos.append("Solo precio de venta del crédito (deuda no informada): sin métricas financieras")
@@ -2572,6 +2570,7 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
                 "ROI operación (%)": roi_oper,
                 "TIR anual (%)": tir,
                 "Encaje": encaje,
+                "2ª hipoteca": txt_2h,
                 "Tasación (€)": round(valor_ref, 0),
                 "Reclamación (€)": round(reclam, 0),
                 "Base subasta (€)": round(base_tot, 0),
@@ -3041,7 +3040,10 @@ if archivo is not None:
                 provs_disponibles = sorted(df_raw[col_prov_col].dropna().astype(str).unique().tolist()) if col_prov_col else []
                 c5, c6 = st.columns(2)
                 provincias_sel = c5.multiselect("Filtrar por provincia (necesario para valorar a mercado con Catastro)", provs_disponibles)
-                desc_obj_pct = c6.slider("Descuento objetivo sobre la deuda (%)", 0, 90, 50)
+                desc_obj_pct = c6.slider("Descuento objetivo sobre la deuda (%)", 0, 90, 35,
+                                         help="El servicer aplica como mínimo un 35 % de descuento sobre la deuda; el inversor puede negociar hasta ~50 %.")
+                filtro_2h = st.radio("2ª hipoteca", ["Todas", "Solo 1ª hipoteca", "Solo 2ª hipoteca (consultar al inversor)"], horizontal=True,
+                                     help="Una 2ª hipoteca cobra después de la primera. No se penaliza: se marca SÍ/NO para que decida el inversor.")
                 adj_pct = st.slider("Adjudicación esperada (% del valor de mercado)", 50, 100, 75,
                                     help="En una subasta el remate suele cerrar en torno al 75 % del valor real.")
                 st.markdown("**💼 Coste de la operación — adjudicar, reformar y vender (por defecto a 0: lo fija el inversor)**")
@@ -3068,6 +3070,11 @@ if archivo is not None:
                     costes={"haircut": c_haircut/100, "legales": c_legal/100, "itp": c_itp/100, "reforma": c_reforma, "cargas": c_cargas, "meses": c_meses}
                 )
 
+            if "2ª hipoteca" in df_res.columns and filtro_2h != "Todas":
+                if filtro_2h.startswith("Solo 1ª"):
+                    df_res = df_res[df_res["2ª hipoteca"] != "SÍ"]
+                else:
+                    df_res = df_res[df_res["2ª hipoteca"] == "SÍ"]
             if len(df_res) == 0:
                 st.warning("⚠️ No se encontraron activos NPL válidos con los filtros seleccionados.")
                 st.stop()
