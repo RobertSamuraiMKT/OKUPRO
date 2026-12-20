@@ -1959,9 +1959,16 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 estado = "REVISAR (Catastro)"
                 recomendacion = "⚠️ Catastro no cuadra con el Excel: revisar antes de ofertar. " + recomendacion
                 score = min(score, 30.0)
+            elif precio_mercado_total and precio_orig / precio_mercado_total < 0.30:
+                estado = "REVISAR (precio anómalo)"
+                recomendacion = ("⚠️ Precio de venta inferior al 30 % del mercado: verificar si es nuda propiedad, cuota parcial, "
+                                 "cargas, garaje/trastero o error del Excel antes de ofertar. " + recomendacion)
+                aviso_cat = (aviso_cat + " " if aviso_cat else "") + "⚠️ Precio < 30 % del valor de mercado"
+                score = min(score, 50.0)
             else:
                 estado = "OK"
             nan = float("nan")
+            sin_cifras = sin_precio or estado == "REVISAR (Catastro)"   # sin ROI cuando Catastro no cuadra
 
             meses_desahucio = COSTE_DESAHUCIO.get(nivel_riesgo, {}).get("meses", 14) if incluir_desahucio else 0
             dir_corta = (direccion[:45] + "...") if len(str(direccion)) > 45 else direccion
@@ -1985,11 +1992,11 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 "Estado análisis": estado,
                 "Aviso Catastro": aviso_cat,
                 "CP": cp,
-                "ROI Flip (%)": nan if sin_precio else round(roi_flip * 100, 1),
-                "Rent. bruta (%)": nan if sin_precio else round(rent_bruta * 100, 1),
-                "Cashflow mensual (€)": nan if sin_precio else cf["cashflow_mensual"],
-                "Rent. neta (%)": nan if sin_precio else cf["rentabilidad_neta"],
-                "Payback (años)": nan if sin_precio else cf["payback_anios"],
+                "ROI Flip (%)": nan if sin_cifras else round(roi_flip * 100, 1),
+                "Rent. bruta (%)": nan if sin_cifras else round(rent_bruta * 100, 1),
+                "Cashflow mensual (€)": nan if sin_cifras else cf["cashflow_mensual"],
+                "Rent. neta (%)": nan if sin_cifras else cf["rentabilidad_neta"],
+                "Payback (años)": nan if sin_cifras else cf["payback_anios"],
                 "Inversión total (€)": cf["inversion_total"],
                 "Riesgo zona": nivel_riesgo,
                 "% Vulnerable": round(porc_vuln, 1),
