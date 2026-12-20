@@ -216,6 +216,30 @@ def encontrar_columna(df, posibles):
                 return col
     return None
 
+
+def encontrar_columna_cp(df):
+    """Busca la columna de código postal con nombres variados: CP, C.P., C.P, Cód. Postal,
+    Codigo Postal, Zip, Zip Code, Postcode, Postal Code... Evita falsos positivos ('cp' dentro de otra palabra)."""
+    import unicodedata
+    def norm(t):
+        t = unicodedata.normalize("NFKD", str(t)).encode("ascii", "ignore").decode().lower()
+        return re.sub(r"[^a-z0-9 ]", " ", t.replace(".", ""))   # 'C.P.' -> 'cp'
+    exactos = {"cp", "c p", "cod postal", "codigo postal", "cod post", "postal", "zip", "zipcode",
+               "zip code", "postcode", "post code", "postal code", "codigopostal", "codpostal"}
+    cand = []
+    for col in df.columns:
+        n = re.sub(r"\s+", " ", norm(col)).strip()
+        if n in exactos or n.replace(" ", "") in {e.replace(" ", "") for e in exactos}:
+            cand.append(col)
+        elif re.search(r"\b(cp|postal|zip|postcode)\b", n):
+            cand.append(col)
+    # preferir la que tenga valores tipo CP (4-5 cifras)
+    for col in cand:
+        v = df[col].dropna().astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
+        if len(v) and v.str.fullmatch(r"\d{4,5}").mean() > 0.5:
+            return col
+    return cand[0] if cand else None
+
 def calcular_descuento(precio):
     if precio < 70000:    return 0.25
     elif precio < 150000: return 0.225
@@ -439,8 +463,8 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
 
     col_id  = encontrar_columna(df, ["id", "prinex", "expediente", "inmueble"])
     col_mun = encontrar_columna(df, ["municipio", "poblacion", "población", "ciudad", "localidad"])
-    col_dir = encontrar_columna(df, ["direccion", "domicilio", "calle", "address"])
-    col_cp  = encontrar_columna(df, ["postal", "cp", "codigo postal", "código postal"])
+    col_dir = encontrar_columna(df, ["direccion", "dirección", "domicilio", "calle", "address"])
+    col_cp  = encontrar_columna_cp(df)
     col_sup = encontrar_columna(df, ["superficie", "metros", "m2", "construidos"])
     col_pre = encontrar_columna(df, ["pvp", "precio", "importe", "valor", "euros"])
     col_ref = encontrar_columna(df, ["catastral", "ref. catastral", "referencia catastral"])
@@ -461,6 +485,8 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
             superficie  = float(row.get(col_sup, 0)) if col_sup and pd.notna(row.get(col_sup)) else 0
             direccion   = str(row.get(col_dir, "")) if col_dir else ""
             cp          = str(row.get(col_cp, "")).strip() if col_cp else ""
+            if cp.endswith(".0"): cp = cp[:-2]          # Excel guarda 8800.0
+            if cp.isdigit() and len(cp) < 5: cp = cp.zfill(5)   # Excel pierde el 0 inicial: 8800 -> 08800
             id_inmueble = str(row.get(col_id, "")) if col_id else ""
             ref_cat     = str(row.get(col_ref, "")) if col_ref else ""
             fase_sae    = str(row.get(col_fase_sae, "")) if col_fase_sae else ""
@@ -1161,7 +1187,7 @@ if archivo is not None:
                     "Fase SAE": ["fase sae","fase_sae","OCUPADO - FASE SAE","fase ocupado"],
                 }
                 for nombre, posibles in cols_check.items():
-                    col = encontrar_columna(df_raw, posibles)
+                    col = encontrar_columna_cp(df_raw) if nombre == "CP" else encontrar_columna(df_raw, posibles)
                     st.write(f"**{nombre}:** {col or '❌ No encontrada'}")
 
             with st.spinner("⏳ Analizando cartera..."):
