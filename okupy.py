@@ -1277,6 +1277,46 @@ def consultar_catastro(ref):
             "anio": first("ant"), "varios": n_unidades > 1}
 
 
+CATASTRO_COORD_URL = "https://ovc.catastro.meh.es/ovcservweb/OVCSWLocalizacionRC/OVCCoordenadas.asmx/Consulta_RCCOOR"
+
+@st.cache_data(ttl=60*60*24*30, show_spinner=False)
+def _catastro_coord_raw(lat, lon):
+    """Catastro: referencia catastral de la parcela que contiene la coordenada (WGS84)."""
+    r = requests.get(CATASTRO_COORD_URL, params={"SRS": "EPSG:4326", "Coordenada_X": lon, "Coordenada_Y": lat}, timeout=10)
+    r.raise_for_status()
+    time.sleep(0.3)
+    return r.text
+
+def cp_desde_coordenadas(lat, lon):
+    """Código postal aproximado a partir de latitud/longitud: coordenada -> parcela catastral -> CP.
+    Devuelve '' si no hay dato. La parcela puede no ser la finca exacta, por eso se marca como aproximado."""
+    try:
+        lat = round(float(lat), 6); lon = round(float(lon), 6)
+    except Exception:
+        return ""
+    if not (27 < lat < 44.5 and -19 < lon < 5):          # fuera de España
+        return ""
+    try:
+        root = ET.fromstring(re.sub(r' xmlns="[^"]+"', "", _catastro_coord_raw(lat, lon), count=1))
+        pc1 = next(root.iter("pc1"), None); pc2 = next(root.iter("pc2"), None)
+        if pc1 is None or pc2 is None or not pc1.text or not pc2.text:
+            return ""
+        rc = (pc1.text.strip() + pc2.text.strip())
+        cat = consultar_catastro(rc)
+        cp = (cat or {}).get("cp", "")
+        return cp.zfill(5) if str(cp).isdigit() else ""
+    except Exception:
+        return ""
+
+def encontrar_columnas_coord(df):
+    """Columnas de latitud y longitud (nombres exactos, para no confundirlas con otras)."""
+    import unicodedata as _u
+    n = lambda t: _u.normalize("NFKD", str(t)).encode("ascii", "ignore").decode().lower().strip()
+    lat = next((c for c in df.columns if n(c) in ("latitud", "latitude", "lat")), None)
+    lon = next((c for c in df.columns if n(c) in ("longitud", "longitude", "lon", "lng", "long")), None)
+    return lat, lon
+
+
 # ─── 1d. CATALUÑA: €/m² DE PISO POR MUNICIPIO (RealAdvisor, jul-nov 2026) ───────
 # Se usa cuando el municipio no está en PRECIOS_BASE. Alquiler estimado = 0,5 % mensual del valor (≈6 % bruto).
 RENT_MENSUAL_SOBRE_VALOR = 0.005
@@ -1471,11 +1511,29 @@ PRECIOS_CAT = {
     "Sort": 1858,
     "Bellver de Cerdanya": 3577,
     "El Pont de Suert": 1608,
+    # ── añadidos (RealAdvisor, pisos €/m², búsqueda dic-2026) ──
+    "Llinars del Vallès": 2390,
+    "L'Ametlla del Vallès": 2689,
+    "Sant Antoni de Vilamajor": 2590,
+    "La Roca del Vallès": 2795,
+    "Montgat": 4246,
+    "Torrelles de Llobregat": 2298,
+    "Cervelló": 2157,
+    "Collbató": 1950,
+    "Sentmenat": 2153,
+    "Sant Esteve Sesrovires": 2415,
+    "Sant Esteve de Palautordera": 2436,
+    "Vilanova del Vallès": 1986,
+    "Santa Coloma de Cervelló": 2481,
+    "La Palma de Cervelló": 2558,
+    "Torrelles de Foix": 966,
+    "Sant Climent de Llobregat": 2989,
 }
 
 import unicodedata
 def _norm_mun(t):
     t = unicodedata.normalize("NFKD", str(t)).encode("ascii", "ignore").decode().lower()
+    t = re.sub(r",\s*(el|la|els|les|los|las|l')\s*$", r" (\1)", t)      # "hospitalet de llobregat, l'" -> "... (l')"
     t = re.sub(r"[^a-z0-9()]+", " ", t).strip()
     m = re.match(r"^(.*?)\s*\(\s*(el|la|els|les|los|las|l)\s*\)$", t)   # "vendrell (el)" -> "el vendrell"
     if m:
@@ -1548,6 +1606,8 @@ SCORE_FASE = {
     "presentacion_demanda":           20,
     "preparacion_doc":                10,
     "obtencion_tasa":                  5,
+    "adjudicada_cesion_remate":      100,
+    "lanzamiento":                    90,
 }
 
 EMOJI_FASE = {
@@ -1561,6 +1621,9 @@ EMOJI_FASE = {
     "presentacion_demanda":          "📝 Presentación demanda",
     "preparacion_doc":               "🗂️ Preparación doc.",
     "obtencion_tasa":                "📌 Obtención tasa",
+    "adjudicada_cesion_remate":      "🏁 Adjudicada / cesión de remate",
+    "lanzamiento":                   "🚪 Lanzamiento solicitado/señalado",
+    "sin_demanda":                   "⛔ No judicializado",
 }
 
 # ─── 4. HELPERS ───────────────────────────────────────────────────────────────
@@ -1683,13 +1746,20 @@ def cargar_vulnerabilidad(ruta="1_0_BD_Municipios_1991_2001_2006_2011.xlsx"):
     except:
         return {}
 
+_VULN_NORM = {}
+
 def obtener_riesgo(municipio, direccion, codigo_postal, vuln_dict):
     mun_up = municipio.upper().strip()
     barrio, origen_barrio = extraer_barrio(direccion, codigo_postal)
     porc = vuln_dict.get(mun_up, None)
+    if porc is None and vuln_dict:
+        k = id(vuln_dict)
+        if k not in _VULN_NORM:
+            _VULN_NORM[k] = {_norm_mun(n): v for n, v in vuln_dict.items()}
+        porc = _VULN_NORM[k].get(_norm_mun(municipio))
 
     if porc is None:
-        return "REVISAR", -0.25, "⚠️ Sin datos oficiales — revisar manualmente", 10.0, "DEFAULT", barrio, origen_barrio
+        return "REVISAR", -0.25, "⚠️ Municipio fuera del Atlas de Vulnerabilidad (solo cubre municipios grandes) — valorar la zona manualmente", 10.0, "DEFAULT", barrio, origen_barrio
 
     if barrio.upper() in BARRIOS_RIESGO_ALTO:
         return "ALTA", -0.5, f"🔴 Barrio vulnerable detectado: {barrio}", porc, "MITMA", barrio, origen_barrio
@@ -1722,6 +1792,21 @@ def link_catastro(ref):
     return ""
 
 # ─── 5. DETECCIÓN MODO NPL ────────────────────────────────────────────────────
+def detectar_cdr(df):
+    """Cesión de remate (p. ej. Hipoges 'Valoración CdR'): se compra la finca ya adjudicada, no la deuda."""
+    for c in df.columns:
+        if "cdr" in str(c).lower() or "cesión de remate" in str(c).lower() or "cesion de remate" in str(c).lower():
+            return True
+    for c in df.columns:
+        if df[c].dtype == object and str(c).lower() in ("tipo", "tipo de inversión", "tipo de inversion", "tipo listado", "operación", "operacion"):
+            if df[c].astype(str).str.lower().str.contains("cesión de remate|cesion de remate").any():
+                return True
+    return False
+
+AVISO_CDR = ("Cesión de remate: la aprueba el juzgado; gastos de venta, cancelación de cargas, IBI y comunidad a cargo "
+             "del comprador; las cargas existentes se mantienen; ocupación normalmente desconocida (sin visitas). "
+             "Pedir al fondo nota de adjudicación, cargas y estado de ocupación antes de ofertar")
+
 def detectar_modo_npl(df):
     """
     Detecta si el Excel es un portfolio NPL.
@@ -1842,6 +1927,7 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
     col_mun = encontrar_columna(df, ["municipio", "poblacion", "población", "ciudad", "localidad"])
     col_dir = encontrar_columna(df, ["direccion", "dirección", "domicilio", "calle", "address"])
     col_cp  = encontrar_columna_cp(df)
+    col_lat, col_lon = encontrar_columnas_coord(df)
     col_sup = encontrar_columna(df, ["superficie", "metros", "m2", "construidos"])
     col_pre = encontrar_columna(df, ["pvp", "precio", "importe", "valor", "euros"])
     col_ref = encontrar_columna(df, ["catastral", "ref. catastral", "referencia catastral"])
@@ -1888,6 +1974,12 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
 
             if superficie <= 0 or precio_orig <= 0 or not municipio or municipio == "nan":
                 continue
+
+            if USAR_CATASTRO and (not cp or cp == "nan") and col_lat and col_lon:
+                cp_c = cp_desde_coordenadas(row.get(col_lat), row.get(col_lon))
+                if cp_c and not cp_no_coincide(cp_c, municipio):
+                    cp = cp_c
+                    aviso_cat = (aviso_cat + " " if aviso_cat else "") + "ℹ️ CP obtenido por coordenadas (aproximado)"
 
             if cp and cp_no_coincide(cp, municipio):
                 aviso_cat = (aviso_cat + " " if aviso_cat else "") + f"ℹ️ El CP {cp} no corresponde a {municipio} según INE ({', '.join(CP_MUNICIPIOS_CAT[cp][:2])}): verificar"
@@ -1975,7 +2067,7 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
             sin_cifras = sin_precio or estado == "REVISAR (Catastro)"   # sin ROI cuando Catastro no cuadra
 
             meses_desahucio = COSTE_DESAHUCIO.get(nivel_riesgo, {}).get("meses", 14) if incluir_desahucio else 0
-            dir_corta = (direccion[:45] + "...") if len(str(direccion)) > 45 else direccion
+            dir_corta = direccion
             url_catastro = link_catastro(ref_cat)
 
             resultados.append({
@@ -1985,7 +2077,7 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 "🔗 Catastro": url_catastro,
                 "Municipio": municipio,
                 "Dirección": dir_corta,
-                "Barrio": barrio,
+                "Barrio": ("Sin identificar" if barrio == "default" else barrio),
                 "Tipo": tipo,
                 "Superficie (m²)": superficie,
                 "Precio original (€)": precio_orig,
@@ -2021,20 +2113,138 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
     return df_res
 
 # ─── 9. PROCESADO NPL ─────────────────────────────────────────────────────────
-def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl):
+# ─── NPL formato Aliseda (una fila por préstamo, sin fase judicial ni catastro) ───
+def detectar_npl_aliseda(df):
+    return (encontrar_columna(df, ["deuda aprox"]) is not None
+            and (encontrar_columna(df, ["ref. préstamo", "ref. prestamo"]) is not None
+                 or encontrar_columna(df, ["tipología garantía", "tipologia garantia"]) is not None))
+
+
+def adaptar_npl_aliseda(df):
+    """Convierte el formato Aliseda al esquema de NPL que entiende procesar_npl.
+    Las filas con solo precio de venta (Sareb) llevan una deuda imputada y se marcan en '_solo_precio'."""
+    def col(*n):
+        c = encontrar_columna(df, list(n))
+        return df[c] if c else pd.Series([float("nan")] * len(df), index=df.index)
+    deuda = pd.to_numeric(col("deuda aprox"), errors="coerce")
+    precio = pd.to_numeric(col("precio (", "precio"), errors="coerce")
+    tas = pd.to_numeric(col("valor tasación", "valor tasacion"), errors="coerce")
+    sup = pd.to_numeric(col("m² construidos", "m2 construidos", "construidos"), errors="coerce")
+    sub = col("subtipo").astype(str).str.lower()
+    resid = sub.str.contains("piso|chalet|casa|vivienda|apart|dúplex|duplex|estudio", regex=True)
+    solo_precio = deuda.isna() & precio.notna() & (precio > 0)
+    ref_al = col("ref. aliseda", "ref aliseda").astype(str)
+    out = pd.DataFrame({
+        "dossier_id": ref_al.where(ref_al != "nan", col("ref. préstamo", "ref. prestamo").astype(str)),
+        "real_estate_id": ref_al,
+        "reference_code": col("ref. préstamo", "ref. prestamo").astype(str),
+        "portfolio": col("cartera").astype(str),
+        "provinc": col("provincia").astype(str),
+        "city": col("municipio").astype(str),
+        "address": col("dirección", "direccion").astype(str),
+        "Property Type ADJ": resid.map({True: "Residential", False: "Other"}),
+        "sqm_covered": sup,
+        "cutoff_opb": deuda,
+        "internal_appraisal_value": tas,
+        "claim": 0.0,
+        "auction_base": float("nan"),
+        "legalphase": "",
+        "Ref. Catastral": "",
+        "Latitud": pd.to_numeric(col("latitud"), errors="coerce"),
+        "Longitud": pd.to_numeric(col("longitud"), errors="coerce"),
+        "_solo_precio": solo_precio,
+        "_precio_venta": precio,
+        "_n_gar": pd.to_numeric(col("nº garantías", "n garantías", "garantías"), errors="coerce"),
+    }, index=df.index)
+    return out
+
+
+# ─── NPL formato Anticipa (UF / OB / Lien / Tasación Subasta) ───
+def detectar_npl_anticipa(df):
+    return (encontrar_columna(df, ["collateral id"]) is not None
+            and encontrar_columna(df, ["importe reclamado"]) is not None
+            and encontrar_columna(df, ["referencia catastral"]) is not None)
+
+
+def _fase_anticipa(t):
+    import unicodedata as _u
+    if t is None or (isinstance(t, float) and t != t):
+        return "sin_demanda"
+    x = _u.normalize("NFKD", str(t)).encode("ascii", "ignore").decode().lower().strip(" *")
+    reglas = [
+        (("adjudicacion", "cesion remate", "cesion de remate"), "adjudicada_cesion_remate"),
+        (("lanzamiento",), "lanzamiento"),
+        (("subasta electronica convocada", "subasta convocada"), "subasta_convocatoria"),
+        (("subasta solicitada", "plazo para subasta"), "subasta_notificacion_edicto"),
+        (("modelo 791", "tasa subasta"), "subasta_pago_tasa"),
+        (("sentencia",), "vista_celebrada"),
+        (("vista", "audiencia previa"), "vista"),
+        (("demanda aceptada", "certificacion registral"), "admision_demanda"),
+        (("demanda presentada", "demanda enviada", "asignacion procedimiento", "contestacion"), "presentacion_demanda"),
+    ]
+    for claves, fase in reglas:
+        if any(k in x for k in claves):
+            return fase
+    return "preparacion_doc"
+
+
+def adaptar_npl_anticipa(df):
+    """Convierte el export de Anticipa al esquema de NPL de procesar_npl (una fila por garantía; préstamo = UF)."""
+    def col(*n):
+        c = encontrar_columna(df, list(n))
+        return df[c] if c else pd.Series([float("nan")] * len(df), index=df.index)
+    tipo = col("tipo inmueble").astype(str).str.upper()
+    resid = tipo.str.contains("VIVIENDA|VIVENDA|CASA|PISO", regex=True)
+    prov_map = {"GERONA": "Girona", "LERIDA": "Lleida"}
+    prov = col("provincia").map(lambda p: "" if pd.isna(p) else prov_map.get(str(p).upper(), str(p).title()))
+    cp = col("código postal", "codigo postal").map(lambda v: "" if pd.isna(v) else str(int(float(v))).zfill(5))
+    tas = pd.to_numeric(col("tasación subasta", "tasacion subasta"), errors="coerce")
+    import unicodedata as _u
+    _n = lambda t: _u.normalize("NFKD", str(t)).encode("ascii", "ignore").decode().lower().strip()
+    _c_fase = next((c for c in df.columns if _n(c) == "ultima fase calculada"), None)   # no la columna 'Código Última Fase'
+    fase_raw = df[_c_fase] if _c_fase else pd.Series([float("nan")] * len(df), index=df.index)
+    fase = fase_raw.map(_fase_anticipa)
+    jud = pd.to_numeric(col("¿judicializado?", "judicializado"), errors="coerce")
+    fase = fase.where(~((jud == 0) & fase_raw.isna()), "sin_demanda")
+    uf = col("uf").astype(str)
+    return pd.DataFrame({
+        "dossier_id": uf.where(uf != "nan", col("ccc14").astype(str)),
+        "real_estate_id": col("collateral id").astype(str),
+        "reference_code": col("ccc14").astype(str),
+        "portfolio": col("portfolio").astype(str),
+        "provinc": prov,
+        "city": col("municipio").astype(str),
+        "address": col("dirección completa", "direccion completa").astype(str),
+        "Código postal": cp,
+        "Property Type ADJ": resid.map({True: "Residential", False: "Other"}),
+        "tipo_inmueble_servicer": tipo,
+        "sqm_covered": float("nan"),
+        "cutoff_opb": pd.to_numeric(col("ob"), errors="coerce"),
+        "internal_appraisal_value": tas,
+        "claim": pd.to_numeric(col("importe reclamado"), errors="coerce"),
+        "auction_base": tas,
+        "legalphase": fase,
+        "lien_rank": pd.to_numeric(col("lien"), errors="coerce"),
+        "Ref. Catastral": col("referencia catastral").astype(str),
+    }, index=df.index)
+
+
+def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
+                 provincias_sel=None, desc_objetivo=0.50, adj_esperada=0.75, costes=None):
     """
-    Procesado específico para carteras NPL / Banco Malo.
-    Detecta columnas automáticamente y aplica score NPL especializado.
+    NPL / compra de deuda. Una fila por PRÉSTAMO (dossier): se suman sus garantías, se valoran a mercado
+    (m² del fondo o del Catastro × €/m² por CP/municipio) y se compara el precio objetivo
+    (deuda × (1 - descuento objetivo)) con el valor de mercado de las garantías.
     """
-    # Mapeo de columnas NPL
     col_id      = encontrar_columna(df, ["dossier_id", "dossier", "id"])
+    col_real    = encontrar_columna(df, ["real_estate_id"])
     col_ref_cod = encontrar_columna(df, ["reference_code", "cod_fondo", "codigo fondo"])
     col_fondo   = encontrar_columna(df, ["portfolio", "cartera", "fondo", "cartera detalle"])
     col_mun     = encontrar_columna(df, ["municipality", "municipio", "ciudad", "localidad", "city"])
     col_prov    = encontrar_columna(df, ["provinc", "province", "provincia"])
     col_dir     = encontrar_columna(df, ["address", "direccion", "domicilio", "calle"])
-    col_tipo    = encontrar_columna(df, ["asset_type", "tipo_inmueble", "tipo inmueble", "tipo"])
-    col_sup     = encontrar_columna(df, ["surface", "superficie", "metros", "m2", "construidos"])
+    col_tipo    = encontrar_columna(df, ["property type adj", "asset_type", "tipo_inmueble", "tipo inmueble", "tipo"])
+    col_sup     = encontrar_columna(df, ["sqm_covered", "sqm", "surface", "superficie", "metros", "m2", "construidos"])
     col_deuda   = encontrar_columna(df, ["cutoff_opb", "deuda", "opb", "saldo"])
     col_tasacion= encontrar_columna(df, ["internal_appraisal_value", "hv_ownership", "tasacion", "valor tasacion", "appraisal"])
     col_reclam  = encontrar_columna(df, ["claim", "reclamacion", "importe reclamado"])
@@ -2043,6 +2253,9 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl)
     col_fecha   = encontrar_columna(df, ["auction_date", "fecha subasta"])
     col_ref_cat = encontrar_columna(df, ["ref. catastral", "catastral", "referencia catastral"])
     col_estado  = encontrar_columna(df, ["estado gestion", "estado", "status"])
+    col_cp_npl  = encontrar_columna_cp(df)
+    col_lat, col_lon = encontrar_columnas_coord(df)
+    col_lien    = encontrar_columna(df, ["lien_rank"])
 
     missing = []
     if not col_deuda:    missing.append("deuda (cutoff_opb)")
@@ -2051,132 +2264,467 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl)
         st.error(f"❌ Columnas NPL no encontradas: {', '.join(missing)}")
         return pd.DataFrame()
 
-    # Eliminar duplicados por dossier_id
-    if col_id:
-        antes = len(df)
-        df = df.drop_duplicates(subset=[col_id])
-        if len(df) < antes:
-            st.info(f"ℹ️ {antes - len(df)} duplicados eliminados por ID de dossier")
+    def _num(v):
+        try:
+            x = float(v)
+            return x if x == x else 0.0
+        except Exception:
+            return 0.0
 
+    # ── Filtros a nivel de fila ──
+    d = df.copy()
+    if fondos_sel and col_fondo:
+        d = d[d[col_fondo].astype(str).isin(fondos_sel)]
+    if provincias_sel and col_prov:
+        d = d[d[col_prov].astype(str).isin(provincias_sel)]
+    if fases_sel and col_fase:
+        d = d[d[col_fase].astype(str).str.strip().str.lower().isin([f.strip().lower() for f in fases_sel])]
+
+    # Presupuesto de consultas al Catastro (solo para garantías residenciales sin m² en el Excel)
+    es_res = lambda r: (not col_tipo) or ("RESID" in str(r.get(col_tipo, "")).upper()) or ("VIVIEND" in str(r.get(col_tipo, "")).upper())
+    n_catastro_previstas = 0
+    if USAR_CATASTRO:
+        for _, r in d.iterrows():
+            if not es_res(r):
+                continue
+            if col_ref_cat and _num(r.get(col_sup)) <= 0 and len(str(r.get(col_ref_cat, "")).strip()) >= 14:
+                n_catastro_previstas += 1
+            elif col_lat and col_lon and pd.notna(r.get(col_lat)) and not (col_cp_npl and str(r.get(col_cp_npl, "")).strip() not in ("", "nan")):
+                n_catastro_previstas += 1
+    usar_cat = USAR_CATASTRO and n_catastro_previstas <= 2500
+    if USAR_CATASTRO and not usar_cat:
+        st.info(f"ℹ️ {n_catastro_previstas:,} garantías necesitarían consulta al Catastro: elige una provincia "
+                f"(p. ej. Barcelona) para valorarlas a mercado. Mientras tanto se usa la tasación del fondo.")
+
+    grupos = d.groupby(col_id, sort=False) if col_id else [(i, d.iloc[[k]]) for k, i in enumerate(d.index)]
     resultados = []
     n_sin_tasacion = 0
 
-    for _, row in df.iterrows():
+    for dossier, g in grupos:
         try:
-            id_val     = str(row.get(col_id, "")) if col_id else ""
-            ref_cod    = str(row.get(col_ref_cod, "")) if col_ref_cod else ""
-            fondo      = str(row.get(col_fondo, "")) if col_fondo else ""
-            municipio  = str(row.get(col_mun, "")).strip() if col_mun else ""
-            provincia  = str(row.get(col_prov, "")).strip() if col_prov else ""
-            direccion  = str(row.get(col_dir, "")) if col_dir else ""
-            tipo_act   = str(row.get(col_tipo, "")).strip() if col_tipo else "Desconocido"
-            superficie = float(row.get(col_sup, 0)) if col_sup and pd.notna(row.get(col_sup)) else 0
-            deuda      = float(row.get(col_deuda, 0)) if pd.notna(row.get(col_deuda)) else 0
-            tasacion   = float(row.get(col_tasacion, 0)) if pd.notna(row.get(col_tasacion)) else 0
-            reclam     = float(row.get(col_reclam, 0)) if col_reclam and pd.notna(row.get(col_reclam)) else 0
-            base_sub   = float(row.get(col_subasta, 0)) if col_subasta and pd.notna(row.get(col_subasta)) else 0
-            fase       = str(row.get(col_fase, "")).strip().lower() if col_fase else ""
-            fecha_sub  = str(row.get(col_fecha, "")) if col_fecha else ""
-            ref_cat    = str(row.get(col_ref_cat, "")) if col_ref_cat else ""
-            estado     = str(row.get(col_estado, "")) if col_estado else ""
+            first = g.iloc[0]
+            deuda = _num(first.get(col_deuda))
+            solo = bool(first.get("_solo_precio", False)) if "_solo_precio" in g.columns else False
+            if solo:                                        # Sareb: solo se informa el precio de venta del crédito
+                p_v = _num(first.get("_precio_venta"))
+                deuda = p_v / (1 - desc_objetivo) if desc_objetivo < 1 else p_v
+            sin_deuda = deuda <= 0                          # p. ej. ficha web de Hipoges: sin deuda ni tasación
+            if sin_deuda:
+                deuda = 0.0
+            if col_real:
+                g = g.drop_duplicates(subset=[col_real])
+            n_gar = len(g)
 
-            # Filtrar sin tasación válida
-            if tasacion <= 0:
+            tasacion_tot = 0.0; base_tot = 0.0; valor_ref = 0.0; mercado_tot = 0.0
+            n_val = 0; sup_tot = 0.0; avisos = []
+            hay_residencial = False
+            provs, muns, fechas = [], [], []
+            tipos = set()
+            for _, r in g.iterrows():
+                tas_i = _num(r.get(col_tasacion)); base_i = _num(r.get(col_subasta))
+                tasacion_tot += tas_i; base_tot += base_i
+                tipo_i = str(r.get(col_tipo, "")).strip() if col_tipo else ""
+                tipos.add(tipo_i)
+                mun_i = str(r.get(col_mun, "")).strip() if col_mun else ""
+                provs.append(str(r.get(col_prov, "")).strip() if col_prov else "")
+                muns.append(mun_i)
+                f_i = pd.to_datetime(r.get(col_fecha), errors="coerce") if col_fecha else pd.NaT
+                if pd.notna(f_i) and f_i.year > 2000: fechas.append(f_i)
+
+                val_i = None
+                if es_res(r):
+                    hay_residencial = True
+                    sup_i = _num(r.get(col_sup)); cp_i = ""
+                    if col_cp_npl:
+                        _c = str(r.get(col_cp_npl, "")).strip()
+                        if _c.endswith(".0"): _c = _c[:-2]
+                        cp_i = _c.zfill(5) if _c.isdigit() else ""
+                    ref_i = str(r.get(col_ref_cat, "")).strip() if col_ref_cat else ""
+                    if usar_cat and not cp_i and col_lat and col_lon and mun_i:
+                        _cc = cp_desde_coordenadas(r.get(col_lat), r.get(col_lon))
+                        if _cc and not cp_no_coincide(_cc, mun_i):
+                            cp_i = _cc
+                    if usar_cat and len(ref_i) >= 14:
+                        cat = consultar_catastro(ref_i)
+                        if cat:
+                            uso = cat["uso"].upper()
+                            if uso and "RESIDENCIAL" not in uso and "VIVIENDA" not in uso:
+                                avisos.append(f"Catastro: uso {cat['uso']}")
+                                sup_i = 0
+                            else:
+                                if sup_i <= 0 and cat["superficie"]: sup_i = float(cat["superficie"])
+                                cp_i = cp_i or cat.get("cp", "") or ""
+                    if sup_i > 0 and mun_i:
+                        t_i = obtener_tipo_inmueble(sup_i)
+                        m = obtener_precios_mercado(mun_i, t_i, sup_i, precios_usuario, cp_i or None)
+                        if m is not None:
+                            val_i = sup_i * m["venta"]; sup_tot += sup_i
+                if val_i is not None:
+                    mercado_tot += val_i; valor_ref += val_i; n_val += 1
+                else:
+                    valor_ref += tas_i
+
+            if tasacion_tot <= 0 and valor_ref <= 0:
                 n_sin_tasacion += 1
+                resultados.append({
+                    "Score NPL": 0.0, "ID Dossier": str(dossier),
+                    "Código Fondo": str(first.get(col_ref_cod, "")) if col_ref_cod else "",
+                    "Fondo/Cartera": str(first.get(col_fondo, "")) if col_fondo else "",
+                    "Provincia": ", ".join(sorted({x for x in provs if x and x != "nan"})),
+                    "Municipio": ", ".join(sorted({x for x in muns if x and x != "nan"})),
+                    "Dirección": str(first.get(col_dir, "")) if col_dir else "",
+                    "Tipo activo": ", ".join(sorted(t for t in tipos if t and t != "nan")) or "Desconocido",
+                    "Nº garantías": n_gar, "Deuda OPB (€)": round(deuda, 0) if deuda > 0 else float("nan"),
+                    "Fuente del valor": "Sin valor de referencia",
+                    "Aviso": "Sin m² ni tasación: no se puede comparar con el mercado. Pedir superficie o tasación al servicer.",
+                    "Recom. fase": "ℹ️ Sin datos para valorar", "_solo": True, "_sd": True})
                 continue
-            if deuda <= 0:
-                continue
+            if valor_ref <= 0:
+                valor_ref = tasacion_tot
 
-            # Filtros de sidebar
-            if fondos_sel and fondo not in fondos_sel:
-                continue
-            if fases_sel:
-                fase_emoji = EMOJI_FASE.get(fase, fase)
-                if fase not in fases_sel:
-                    continue
+            # Cargas: una hipoteca anterior (senior) se come el valor antes de cobrar nosotros
+            col_senior = encontrar_columna(df, ["senior_claim"])
+            col_post   = encontrar_columna(df, ["suma_cargas_post_jr_lien"])
+            senior = max((_num(x) for x in g[col_senior]), default=0) if col_senior else 0
+            post   = max((_num(x) for x in g[col_post]), default=0) if col_post else 0
+            if senior > 0:
+                avisos.append(f"Carga anterior (senior) {senior:,.0f} € descontada del valor")
+                valor_ref = max(valor_ref - senior, valor_ref * 0.01)
+            if post > 0:
+                avisos.append(f"Cargas posteriores {post:,.0f} €")
+            if deuda > 0 and deuda / valor_ref < 0.10:
+                avisos.append("Deuda < 10 % del valor: posible rango posterior, verificar cargas anteriores")
 
-            # Filtro tipo inmueble NPL
+            fondo = str(first.get(col_fondo, "")) if col_fondo else ""
+            fase = str(first.get(col_fase, "")).strip().lower() if col_fase else ""
+            tipo_act = ", ".join(sorted(t for t in tipos if t and t != "nan")) or "Desconocido"
             tipo_up = tipo_act.upper()
-            if tipo_filtro_npl == "Solo pisos" and not any(x in tipo_up for x in ["PISO", "APART", "ESTUDIO", "FLAT"]):
-                continue
-            if tipo_filtro_npl == "Solo casas" and not any(x in tipo_up for x in ["CASA", "CHALET", "UNIFAM", "VILLA"]):
-                continue
+            if tipo_filtro_npl == "Solo pisos" and not any(x in tipo_up for x in ["PISO", "APART", "ESTUDIO", "FLAT", "RESID"]): continue
+            if tipo_filtro_npl == "Solo casas" and not any(x in tipo_up for x in ["CASA", "CHALET", "UNIFAM", "VILLA"]): continue
 
-            # Métricas financieras NPL
-            ltv_real = round(deuda / tasacion * 100, 1) if tasacion > 0 else 999
-            if max_ltv < 100 and ltv_real > max_ltv:
+            ltv_real = round(deuda / valor_ref * 100, 1) if valor_ref > 0 else 999
+            if max_ltv < 100 and ltv_real > max_ltv and not solo and not sin_deuda:
                 continue
 
-            precio_entrada = base_sub if base_sub > 0 else deuda * 0.75
-            descuento_tasacion = round((tasacion - precio_entrada) / tasacion * 100, 1) if tasacion > 0 else 0
-            precio_m2 = round(tasacion / superficie, 0) if superficie > 0 else 0
+            precio_obj = deuda * (1 - desc_objetivo)
+            if sin_deuda:
+                precio_obj = valor_ref * 0.70                 # referencia: sin deuda no hay descuento sobre deuda
+                avisos.append("Deuda no informada: el precio objetivo es solo una referencia (70 % del valor de mercado). "
+                              "Pedir la deuda al servicer para calcular el descuento real")
+            desc_real = round((valor_ref - precio_obj) / valor_ref * 100, 1) if valor_ref > 0 else 0
+            margen = round((valor_ref / precio_obj - 1) * 100, 1) if precio_obj > 0 else 0
 
-            # LTV etiqueta
+            # ── Método de análisis de NPL: adjudicación esperada, cobro, coste efectivo y riesgo de subasta desierta ──
+            adj_esp = valor_ref * adj_esperada                         # el remate suele cerrar en torno al 75 % del valor real
+            cobro_esp = min(deuda, adj_esp)                           # lo que cobra el acreedor si gana un tercero
+            rent_fin = round((cobro_esp - precio_obj) / precio_obj * 100, 1) if precio_obj > 0 else 0
+            coste_viv = precio_obj + max(0.0, adj_esp - deuda)        # puja hasta la deuda sin pagar más que el precio del crédito
+            desc_viv = round((1 - coste_viv / valor_ref) * 100, 1) if valor_ref > 0 else 0
+            capital_desierta = round(max(0.0, 0.5 * base_tot - precio_obj), 0) if base_tot > 0 else float("nan")
+            segundo_rango = bool(col_lien) and any(_num(x) >= 2 for x in g[col_lien])
+            if segundo_rango:
+                avisos.append("Segunda hipoteca (lien 2): cobra después de la primera; verificar la deuda anterior")
+            if deuda > valor_ref:
+                avisos.append("Deuda superior al valor: alto riesgo de subasta desierta (el acreedor tendría que adjudicarse el inmueble)")
+            if base_tot > 0:
+                if adj_esp < 0.70 * base_tot:
+                    avisos.append("Adjudicación esperada < 70 % del tipo de subasta: no quedaría firme, riesgo de desierta")
+                if capital_desierta > 0:
+                    avisos.append(f"Si queda desierta: ~{capital_desierta:,.0f} € extra para adjudicarse (50 % del tipo); confirmar con abogado")
+            else:
+                avisos.append("Tipo de subasta desconocido: pedirlo antes de ofertar")
+            # Operación completa (adjudicar, reformar y vender): costes que fija el inversor, por defecto a 0
+            c = costes or {}
+            venta_neta = valor_ref * (1 - c.get("haircut", 0))
+            coste_total = (precio_obj + c.get("cargas", 0) + c.get("legales", 0) * deuda
+                           + c.get("itp", 0) * adj_esp + c.get("reforma", 0) * n_gar)
+            roi_oper = round((venta_neta - coste_total) / coste_total * 100, 1) if coste_total > 0 else float("nan")
+            meses = max(c.get("meses", 24), 1)
+            tir = round(((venta_neta / coste_total) ** (12 / meses) - 1) * 100, 1) if coste_total > 0 and venta_neta > 0 else float("nan")
+            fin_ok = rent_fin >= 25; viv_ok = desc_viv >= 25
+            encaje = "💶🏠 Ambos" if (fin_ok and viv_ok) else ("💶 Financiero" if fin_ok else ("🏠 Inmobiliario" if viv_ok else "—"))
+
             if ltv_real <= 60:    nivel_ltv = "🟢 Óptimo"
             elif ltv_real <= 80:  nivel_ltv = "🟡 Moderado"
             elif ltv_real <= 100: nivel_ltv = "🟠 Elevado"
             else:                 nivel_ltv = "🔴 Crítico"
 
-            # Fase legible
             fase_legible = EMOJI_FASE.get(fase, fase.replace("_", " ").title() if fase else "Desconocida")
+            if not fase:                        recom_fase = "ℹ️ Fase judicial no informada por el servicer"
+            elif SCORE_FASE.get(fase, 0) >= 80: recom_fase = "⚡ ACTUAR URGENTE — Subasta próxima"
+            elif SCORE_FASE.get(fase, 0) >= 60: recom_fase = "⚠️ Proceso avanzado — Monitorizar"
+            elif SCORE_FASE.get(fase, 0) >= 30: recom_fase = "📋 Proceso en curso — Tiempo disponible"
+            else:                               recom_fase = "🗂️ Fase inicial — Largo plazo"
 
-            # Recomendación por fase
-            if SCORE_FASE.get(fase, 0) >= 80:
-                recom_fase = "⚡ ACTUAR URGENTE — Subasta próxima"
-            elif SCORE_FASE.get(fase, 0) >= 60:
-                recom_fase = "⚠️ Proceso avanzado — Monitorizar"
-            elif SCORE_FASE.get(fase, 0) >= 30:
-                recom_fase = "📋 Proceso en curso — Tiempo disponible"
-            else:
-                recom_fase = "🗂️ Fase inicial — Largo plazo"
-
-            # Score NPL
-            score = calcular_score_npl(deuda, tasacion, reclam, precio_entrada, fase)
-
-            # Filtro mínimo score
-            if score < min_score:
+            reclam = _num(first.get(col_reclam)) if col_reclam else 0
+            score = calcular_score_npl(deuda, valor_ref, reclam, precio_obj, fase)
+            if segundo_rango:
+                score = min(score, 50.0)
+            if deuda > 0 and deuda / valor_ref < 0.10 and not solo:
+                score = min(score, 50.0)          # deuda anormalmente baja: posible rango posterior
+            if solo:
+                score = round(min(100.0, max(0.0, desc_real / 60 * 100)), 1)   # solo cuenta el descuento frente a mercado
+                avisos.append("Solo precio de venta del crédito (deuda no informada): sin métricas financieras")
+            if sin_deuda:
+                score = 0.0                                   # sin deuda no hay puntuación financiera; se ordena al final
+            elif score < min_score:
                 continue
 
-            url_catastro = link_catastro(ref_cat)
-            dir_corta = (direccion[:50] + "...") if len(str(direccion)) > 50 else direccion
+            if n_val == 0:        fuente = "Tasación fondo (sin m² ni precio de zona)"
+            elif n_val == n_gar:  fuente = "Mercado OKUPRO (todas las garantías)"
+            else:                 fuente = f"Mixto: {n_val} de {n_gar} a mercado, resto tasación fondo"
+
+            ref_cat = str(first.get(col_ref_cat, "")) if col_ref_cat else ""
+            prov_txt = provs[0] if len(set(provs)) <= 1 else f"{provs[0]} (+{len(set(provs))-1})"
+            mun_txt = muns[0] if len(set(muns)) <= 1 else f"{muns[0]} (+{len(set(muns))-1})"
+            dir_txt = str(first.get(col_dir, "")) if col_dir else ""
+            if n_gar > 1: dir_txt += f"  (+{n_gar-1} garantías)"
+            fecha_txt = str(max(fechas).date()) if fechas else ""
+            if fechas and max(fechas) < pd.Timestamp.today().normalize():
+                fecha_txt += " (pasada)"
+                avisos.append("Fecha de subasta pasada: verificar estado actual")
 
             resultados.append({
                 "Score NPL": score,
-                "ID Dossier": id_val,
-                "Código Fondo": ref_cod,
+                "ID Dossier": str(dossier),
+                "Código Fondo": str(first.get(col_ref_cod, "")) if col_ref_cod else "",
                 "Fondo/Cartera": fondo,
                 "Ref. Catastral": ref_cat,
-                "🔗 Catastro": url_catastro,
-                "Provincia": provincia,
-                "Municipio": municipio,
-                "Dirección": dir_corta,
+                "🔗 Catastro": link_catastro(ref_cat),
+                "Provincia": prov_txt,
+                "Municipio": mun_txt,
+                "Dirección": dir_txt,
                 "Tipo activo": tipo_act,
-                "Superficie (m²)": superficie,
+                "Nº garantías": n_gar,
+                "Garantías a mercado": n_val,
+                "Superficie (m²)": round(sup_tot, 1),
                 "Deuda OPB (€)": round(deuda, 0),
-                "Tasación (€)": round(tasacion, 0),
+                "Tasación fondo (€)": round(tasacion_tot, 0),
+                "Valor mercado OKUPRO (€)": round(valor_ref, 0),
+                "Fuente del valor": fuente,
+                "Precio objetivo (€)": round(precio_obj, 0),
+                "Margen vs mercado (%)": margen,
+                "Adjudicación esperada (€)": round(adj_esp, 0),
+                "Cobro esperado (€)": round(cobro_esp, 0),
+                "Rentab. financiera (%)": rent_fin,
+                "Coste efectivo vivienda (€)": round(coste_viv, 0),
+                "Descuento vivienda vs mercado (%)": desc_viv,
+                "Capital si queda desierta (€)": capital_desierta,
+                "Coste total operación (€)": round(coste_total, 0),
+                "ROI operación (%)": roi_oper,
+                "TIR anual (%)": tir,
+                "Encaje": encaje,
+                "Tasación (€)": round(valor_ref, 0),
                 "Reclamación (€)": round(reclam, 0),
-                "Base subasta (€)": round(base_sub, 0),
+                "Base subasta (€)": round(base_tot, 0),
                 "LTV real (%)": ltv_real,
                 "Nivel LTV": nivel_ltv,
-                "Descuento s/tasación (%)": descuento_tasacion,
-                "Precio/m² (€)": precio_m2,
+                "Descuento s/tasación (%)": desc_real,
+                "Precio/m² (€)": round(mercado_tot / sup_tot, 0) if sup_tot > 0 else 0,
                 "Fase judicial": fase_legible,
-                "Fecha subasta": fecha_sub,
-                "Estado gestión": estado,
+                "Fecha subasta": fecha_txt,
+                "Estado gestión": str(first.get(col_estado, "")) if col_estado else "",
+                "Aviso": "; ".join(sorted(set(avisos))),
                 "Recom. fase": recom_fase,
+                "_solo": solo or sin_deuda,
+                "_sd": sin_deuda,
             })
-        except:
+        except Exception:
             continue
 
     if n_sin_tasacion > 0:
-        st.info(f"ℹ️ {n_sin_tasacion} activos sin tasación válida fueron excluidos del análisis.")
+        st.info(f"ℹ️ {n_sin_tasacion} préstamos no tienen m² ni tasación: aparecen al final sin valorar "
+                f"(piden superficie o tasación al servicer).")
 
     df_res = pd.DataFrame(resultados)
     if len(df_res) > 0:
+        m = df_res["_solo"]
+        for c_ in ["Deuda OPB (€)", "LTV real (%)", "Cobro esperado (€)", "Rentab. financiera (%)",
+                   "Coste efectivo vivienda (€)", "Descuento vivienda vs mercado (%)", "Capital si queda desierta (€)",
+                   "Adjudicación esperada (€)"]:
+            if c_ in df_res.columns:
+                df_res.loc[m, c_] = float("nan")
+        df_res.loc[m, "Nivel LTV"] = "—"
+        df_res.loc[m, "Encaje"] = "—"
+        sd = df_res["_sd"].fillna(False).astype(bool) if "_sd" in df_res.columns else m & False
+        for c_ in ["Coste total operación (€)", "ROI operación (%)", "TIR anual (%)", "Margen vs mercado (%)",
+                   "Descuento s/tasación (%)"]:
+            if c_ in df_res.columns:
+                df_res.loc[sd, c_] = float("nan")
+        df_res = df_res.drop(columns=[c_ for c_ in ("_solo", "_sd") if c_ in df_res.columns])
         df_res = df_res.sort_values("Score NPL", ascending=False).reset_index(drop=True)
     return df_res
 
 # ─── 10. GENERADOR PDF ────────────────────────────────────────────────────────
+# ─── MODO ALQUILADOS ──────────────────────────────────────────────────────────
+def detectar_modo_alquilados(df):
+    """Cartera de inmuebles alquilados: trae renta actual y fecha de fin de contrato."""
+    renta = encontrar_columna(df, ["renta_actual", "renta actual", "renta mensual"])
+    fin   = encontrar_columna(df, ["fin_contrato", "fin de contrato", "fin contrato"])
+    return fin is not None and (renta is not None or encontrar_columna(df, ["precio", "pvp"]) is not None)
+
+
+def procesar_alquilados(df, tipo_filtro, precios_usuario):
+    """Compra de inmuebles alquilados: se valora el piso LIBRE (cuando salga el inquilino) y se mide
+    el descuento de compra, el plazo hasta que quede libre y el ROI anualizado de venderlo entonces."""
+    col_mun = encontrar_columna(df, ["municipio", "poblacion", "población", "ciudad", "localidad"])
+    col_dir = encontrar_columna(df, ["direccion", "dirección", "domicilio", "calle", "address"])
+    col_cp  = encontrar_columna_cp(df)
+    col_lat, col_lon = encontrar_columnas_coord(df)
+    col_sup = encontrar_columna(df, ["superficie", "m² construidos", "m2 construidos", "construidos", "metros"])
+    col_pre = encontrar_columna(df, ["pvp", "precio (", "precio", "importe"])
+    col_ref = encontrar_columna(df, ["referencia catastral", "ref. catastral", "catastral"])
+    col_id  = encontrar_columna(df, ["id inmueble", "expediente", "referencia", "id"])
+    col_ren = encontrar_columna(df, ["renta_actual", "renta actual", "renta mensual"])
+    col_fin = encontrar_columna(df, ["fin_contrato", "fin de contrato", "fin contrato"])
+    col_deu = encontrar_columna(df, ["deuda_total", "deuda total", "deuda"])
+    col_tip = encontrar_columna(df, ["venta especial", "tipo de alquiler"])
+    col_url = encontrar_columna(df, ["link", "enlace"])
+    if not col_mun or not col_pre or not col_sup:
+        st.error("❌ Faltan columnas de municipio, precio o superficie.")
+        return pd.DataFrame()
+
+    hoy = pd.Timestamp.today().normalize()
+    filas = []
+    for _, row in df.iterrows():
+        try:
+            municipio = str(row.get(col_mun, "")).strip()
+            pvp = float(row.get(col_pre)) if pd.notna(row.get(col_pre)) else 0
+            sup = float(row.get(col_sup)) if pd.notna(row.get(col_sup)) else 0
+            direccion = str(row.get(col_dir, "")) if col_dir else ""
+            if direccion == "nan": direccion = ""
+            cp = str(row.get(col_cp, "")).strip() if col_cp else ""
+            if cp.endswith(".0"): cp = cp[:-2]
+            if cp.isdigit() and len(cp) < 5: cp = cp.zfill(5)
+            if cp == "nan": cp = ""
+            ref_cat = str(row.get(col_ref, "")) if col_ref else ""
+            if ref_cat == "nan": ref_cat = ""
+            renta = float(row.get(col_ren)) if col_ren and pd.notna(row.get(col_ren)) else float("nan")
+            fin = pd.to_datetime(row.get(col_fin), errors="coerce") if col_fin else pd.NaT
+
+            aviso = ""
+            if USAR_CATASTRO and ref_cat:
+                cat = consultar_catastro(ref_cat)
+                if cat:
+                    if not cp: cp = cat["cp"]
+                    if not direccion and cat["direccion"]: direccion = cat["direccion"]
+                    uso = cat["uso"].upper()
+                    if uso and "RESIDENCIAL" not in uso and "VIVIENDA" not in uso:
+                        aviso = f"⚠️ Catastro: uso {cat['uso']} (no vivienda)"
+                    elif cat["varios"]:
+                        aviso = "ℹ️ Referencia de finca con varias unidades: confirmar piso"
+                    if cat["superficie"] and sup > 0 and abs(cat["superficie"] - sup) / sup > 0.25:
+                        aviso += f" ⚠️ Superficie Catastro {cat['superficie']:.0f} m² vs {sup:.0f} m²"
+                else:
+                    aviso = "ℹ️ Catastro sin respuesta"
+
+            if sup <= 0 or pvp <= 0 or not municipio or municipio == "nan":
+                continue
+            if USAR_CATASTRO and not cp and col_lat and col_lon:
+                cp_c = cp_desde_coordenadas(row.get(col_lat), row.get(col_lon))
+                if cp_c and not cp_no_coincide(cp_c, municipio):
+                    cp = cp_c
+                    aviso = (aviso + " " if aviso else "") + "ℹ️ CP obtenido por coordenadas (aproximado)"
+            if cp and cp_no_coincide(cp, municipio):
+                aviso = (aviso + " " if aviso else "") + f"ℹ️ El CP {cp} no corresponde a {municipio} según INE ({', '.join(CP_MUNICIPIOS_CAT[cp][:2])}): verificar"
+
+            tipo = obtener_tipo_inmueble(sup)
+            if re.search(r"(?i)\b(plt|pta|esc)\s*:\s*(?!(?:plt|pta|esc)\b)[\w-]", direccion):
+                tipo = "PISO"
+            if tipo_filtro == "Solo pisos" and tipo != "PISO": continue
+            if tipo_filtro == "Solo casas" and tipo != "CASA": continue
+
+            mercado = obtener_precios_mercado(municipio, tipo, sup, precios_usuario, cp)
+            sin_precio = mercado is None
+            if sin_precio:
+                origen = "⚠️ Sin precio de mercado"
+                valor_libre = alq_mercado = float("nan")
+            else:
+                origen = "✅ Base datos (CP)" if mercado.get("_cp") else ("✅ Municipio Cataluña (RealAdvisor 2026)" if mercado.get("_cat") else "✅ Base datos")
+                if mercado.get("_f"):
+                    origen = f"⚠️ Sin CP: media municipal ×{mercado['_f']} (zonas desiguales)"
+                valor_libre = sup * mercado["venta"]
+                alq_mercado = sup * mercado["alquiler"]
+
+            # plazo hasta que quede libre
+            if pd.isna(fin) or fin.year >= 2060:
+                anios = float("nan"); plazo_txt = "Indefinido / sin fecha"
+            else:
+                anios = max((fin - hoy).days / 365.25, 0.0)
+                plazo_txt = f"{anios:.1f} años"
+
+            if sin_precio:
+                desc = roi_total = roi_anual = rent_libre = float("nan")
+            else:
+                desc = 1 - pvp / valor_libre
+                roi_total = valor_libre / pvp - 1
+                roi_anual = ((valor_libre / pvp) ** (1 / max(anios, 1.0)) - 1) if (pd.notna(anios) and anios <= 15 and valor_libre > 0) else float("nan")
+                rent_libre = alq_mercado * 12 / pvp
+
+            # estado
+            if sin_precio:
+                estado = "SIN PRECIO DE MERCADO"
+            elif "no vivienda" in aviso or "Superficie Catastro" in aviso:
+                estado = "REVISAR (Catastro)"
+            elif sup > 1000:
+                estado = "REVISAR (superficie anómala)"; aviso += " ⚠️ Superficie > 1.000 m²"
+            elif "no corresponde a" in aviso:
+                estado = "REVISAR (CP/municipio)"
+            elif pvp / valor_libre < 0.30:
+                estado = "REVISAR (precio anómalo)"; aviso += " ⚠️ Precio < 30 % del valor de mercado"
+            else:
+                estado = "OK"
+
+            # score: descuento 50 % · plazo 30 % · rentabilidad del alquiler libre 20 %
+            if sin_precio:
+                score = 0.0
+            else:
+                s_desc = min(max(desc / 0.60, 0), 1) * 100
+                s_plazo = 0 if pd.isna(anios) else min(max((6 - anios) / 5, 0), 1) * 100
+                s_rent = min(max(rent_libre / 0.08, 0), 1) * 100
+                score = round(0.5 * s_desc + 0.3 * s_plazo + 0.2 * s_rent, 1)
+                if estado == "REVISAR (Catastro)": score = min(score, 30.0)
+                elif estado != "OK": score = min(score, 50.0)
+            ocultar = sin_precio or estado == "REVISAR (Catastro)"
+            nan = float("nan")
+
+            filas.append({
+                "Score": score,
+                "Estado análisis": estado,
+                "ID": str(row.get(col_id, "")) if col_id else "",
+                "Municipio": municipio,
+                "CP": cp,
+                "Dirección": direccion,
+                "Tipo": tipo,
+                "Superficie (m²)": sup,
+                "Precio compra (€)": pvp,
+                "Valor mercado libre (€)": nan if ocultar else round(valor_libre),
+                "Descuento vs mercado (%)": nan if ocultar else round(desc * 100, 1),
+                "Fin de contrato": fin.date() if pd.notna(fin) and fin.year < 2060 else ("Indefinido" if pd.notna(fin) else "Sin fecha"),
+                "Plazo hasta libre": plazo_txt,
+                "Años hasta libre": nan if pd.isna(anios) else round(anios, 1),
+                "ROI si vende al quedar libre (%)": nan if ocultar else round(roi_total * 100, 1),
+                "ROI anualizado (%)": nan if ocultar or pd.isna(roi_anual) else round(roi_anual * 100, 1),
+                "Rent. bruta si alquila libre (%)": nan if ocultar else round(rent_libre * 100, 1),
+                "Renta actual (€/mes)": renta,
+                "Renta mercado est. (€/mes)": nan if ocultar else round(alq_mercado),
+                "Rent. actual s/ precio (%)": nan if pd.isna(renta) else round(renta * 12 / pvp * 100, 1),
+                "Deuda inquilino (€)": float(row.get(col_deu)) if col_deu and pd.notna(row.get(col_deu)) else nan,
+                "Tipo de alquiler": str(row.get(col_tip, "")) if col_tip else "",
+                "Origen precio": origen,
+                "Aviso": aviso.strip(),
+                "Ref. Catastral": ref_cat,
+                "🔗 Catastro": link_catastro(ref_cat) if ref_cat else "",
+                "Enlace": str(row.get(col_url, "")) if col_url else "",
+            })
+        except Exception:
+            continue
+    out = pd.DataFrame(filas)
+    if not out.empty:
+        out = out.sort_values("Score", ascending=False).reset_index(drop=True)
+    return out
+
+
 def generar_pdf_inmueble(row, modo_npl=False):
     buf = BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4,
@@ -2296,6 +2844,8 @@ def generar_pdf_inmueble(row, modo_npl=False):
 # ─── 11. SIDEBAR ──────────────────────────────────────────────────────────────
 st.sidebar.header("⚙️ Configuración")
 tipo_filtro = st.sidebar.radio("Tipo de inmueble:", ["Todos", "Solo pisos", "Solo casas"])
+tipo_cartera = st.sidebar.selectbox("Tipo de cartera", ["Automático", "Okupados", "NPL", "Alquilados"],
+                                    help="Automático detecta el tipo por las columnas del Excel. Cámbialo solo si el servicer usa otros nombres de columna.")
 USAR_CATASTRO = st.sidebar.checkbox("🏛️ Completar CP y dirección con Catastro (lento: ~0,5 s por inmueble)", value=True,
                                     help="Consulta la Sede del Catastro con cada referencia catastral para sacar código postal, dirección y uso. Mejora el precio por zona.")
 top_n = st.sidebar.slider("Top resultados a mostrar", 10, 200, 50, step=5)
@@ -2354,11 +2904,36 @@ vuln_dict = cargar_vulnerabilidad()
 
 if archivo is not None:
     try:
-        df_raw = pd.read_excel(archivo)
+        _xl = pd.ExcelFile(archivo)
+        _hoja = _xl.sheet_names[0]
+        for _n in _xl.sheet_names:                       # carteras con varias hojas: usar la de datos completos
+            if _n.strip().lower() in ("data", "datos", "detalle"):
+                _hoja = _n
+                break
+        df_raw = _xl.parse(_hoja)
+        if len(_xl.sheet_names) > 1:
+            st.caption(f"📄 Hoja analizada: **{_hoja}** (el archivo tiene {len(_xl.sheet_names)} hojas)")
         st.success(f"✅ Archivo cargado: **{len(df_raw):,} filas** · {len(df_raw.columns)} columnas")
 
         # ── Detectar modo ──────────────────────────────────────────────────────
         modo_npl = detectar_modo_npl(df_raw)
+        modo_alq = (not modo_npl) and detectar_modo_alquilados(df_raw)
+        npl_aliseda = (tipo_cartera in ("Automático", "NPL")) and detectar_npl_aliseda(df_raw)
+        if npl_aliseda:
+            modo_npl, modo_alq = True, False
+            df_raw = adaptar_npl_aliseda(df_raw)
+            st.caption("📄 Formato NPL de Aliseda detectado: una fila por préstamo, sin fase judicial ni referencia catastral.")
+        npl_anticipa = (tipo_cartera in ("Automático", "NPL")) and (not npl_aliseda) and detectar_npl_anticipa(df_raw)
+        if npl_anticipa:
+            modo_npl, modo_alq = True, False
+            df_raw = adaptar_npl_anticipa(df_raw)
+            st.caption("📄 Formato NPL de Anticipa detectado: se usa el tipo de subasta, el rango de la hipoteca y la fase judicial del export.")
+        if tipo_cartera == "Okupados":
+            modo_npl, modo_alq = False, False
+        elif tipo_cartera == "NPL":
+            modo_npl, modo_alq = True, False
+        elif tipo_cartera == "Alquilados":
+            modo_npl, modo_alq = False, True
 
         if modo_npl:
             st.markdown(
@@ -2385,6 +2960,22 @@ if archivo is not None:
                 min_score_npl = c3.slider("Score NPL mínimo", 0, 100, 0)
                 max_ltv       = c4.slider("LTV máximo (%)", 50, 200, 120)
                 tipo_filtro_npl = st.radio("Tipo de activo:", ["Todos","Solo pisos","Solo casas"], horizontal=True)
+                col_prov_col = encontrar_columna(df_raw, ["provinc", "province", "provincia"])
+                provs_disponibles = sorted(df_raw[col_prov_col].dropna().astype(str).unique().tolist()) if col_prov_col else []
+                c5, c6 = st.columns(2)
+                provincias_sel = c5.multiselect("Filtrar por provincia (necesario para valorar a mercado con Catastro)", provs_disponibles)
+                desc_obj_pct = c6.slider("Descuento objetivo sobre la deuda (%)", 0, 90, 50)
+                adj_pct = st.slider("Adjudicación esperada (% del valor de mercado)", 50, 100, 75,
+                                    help="En una subasta el remate suele cerrar en torno al 75 % del valor real.")
+                st.markdown("**💼 Coste de la operación — adjudicar, reformar y vender (por defecto a 0: lo fija el inversor)**")
+                k1, k2, k3 = st.columns(3)
+                c_haircut = k1.slider("Margen de seguridad sobre el valor de venta (%)", 0, 40, 0)
+                c_legal   = k2.slider("Costes legales (% de la deuda)", 0, 15, 0)
+                c_itp     = k3.slider("Impuestos ITP/AJD (% s/ adjudicación)", 0, 15, 0)
+                k4, k5, k6 = st.columns(3)
+                c_reforma = k4.number_input("Reforma por inmueble (€)", 0, 200000, 0, step=1000)
+                c_cargas  = k5.number_input("Cargas pendientes IBI y comunidad por préstamo (€)", 0, 200000, 0, step=500)
+                c_meses   = k6.slider("Duración de la operación (meses)", 6, 60, 24)
 
             with st.spinner("⏳ Analizando cartera NPL..."):
                 df_res = procesar_npl(
@@ -2393,7 +2984,11 @@ if archivo is not None:
                     fases_sel=fases_sel,
                     min_score=min_score_npl,
                     max_ltv=max_ltv,
-                    tipo_filtro_npl=tipo_filtro_npl
+                    tipo_filtro_npl=tipo_filtro_npl,
+                    provincias_sel=provincias_sel,
+                    desc_objetivo=desc_obj_pct / 100,
+                    adj_esperada=adj_pct / 100,
+                    costes={"haircut": c_haircut/100, "legales": c_legal/100, "itp": c_itp/100, "reforma": c_reforma, "cargas": c_cargas, "meses": c_meses}
                 )
 
             if len(df_res) == 0:
@@ -2418,10 +3013,14 @@ if archivo is not None:
             cols_mostrar_npl = [
                 "Score NPL", "ID Dossier", "Código Fondo", "Fondo/Cartera",
                 "Ref. Catastral", "Provincia", "Municipio", "Dirección",
-                "Tipo activo", "Superficie (m²)",
-                "Deuda OPB (€)", "Tasación (€)", "Reclamación (€)", "Base subasta (€)",
-                "LTV real (%)", "Nivel LTV", "Descuento s/tasación (%)", "Precio/m² (€)",
-                "Fase judicial", "Fecha subasta", "Recom. fase"
+                "Tipo activo", "Nº garantías", "Garantías a mercado", "Superficie (m²)",
+                "Deuda OPB (€)", "Tasación fondo (€)", "Valor mercado OKUPRO (€)", "Precio objetivo (€)",
+                "Margen vs mercado (%)", "Fuente del valor", "Reclamación (€)", "Base subasta (€)",
+                "Adjudicación esperada (€)", "Rentab. financiera (%)", "Coste efectivo vivienda (€)",
+                "Descuento vivienda vs mercado (%)", "Capital si queda desierta (€)",
+                "Coste total operación (€)", "ROI operación (%)", "TIR anual (%)", "Encaje",
+                "LTV real (%)", "Nivel LTV", "Precio/m² (€)",
+                "Fase judicial", "Fecha subasta", "Aviso", "Recom. fase"
             ]
             cols_mostrar_npl = [c for c in cols_mostrar_npl if c in df_res.columns]
             df_display = df_res[cols_mostrar_npl].head(top_n).copy()
@@ -2442,7 +3041,18 @@ if archivo is not None:
 
             fmt_npl = {
                 "Deuda OPB (€)": "€ {:,.0f}",
-                "Tasación (€)": "€ {:,.0f}",
+                "Tasación fondo (€)": "€ {:,.0f}",
+                "Valor mercado OKUPRO (€)": "€ {:,.0f}",
+                "Precio objetivo (€)": "€ {:,.0f}",
+                "Margen vs mercado (%)": "{:.1f}%",
+                "Adjudicación esperada (€)": "€ {:,.0f}",
+                "Rentab. financiera (%)": "{:.1f}%",
+                "Coste efectivo vivienda (€)": "€ {:,.0f}",
+                "Descuento vivienda vs mercado (%)": "{:.1f}%",
+                "Capital si queda desierta (€)": "€ {:,.0f}",
+                "Coste total operación (€)": "€ {:,.0f}",
+                "ROI operación (%)": "{:.1f}%",
+                "TIR anual (%)": "{:.1f}%",
                 "Reclamación (€)": "€ {:,.0f}",
                 "Base subasta (€)": "€ {:,.0f}",
                 "LTV real (%)": "{:.1f}%",
@@ -2573,6 +3183,46 @@ if archivo is not None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
 
+        elif modo_alq:
+            # ── MODO ALQUILADOS ───────────────────────────────────────────────
+            st.markdown(
+                '<span class="badge-okup">🔑 MODO ALQUILADOS — Compra con inquilino: se valora el piso libre</span>',
+                unsafe_allow_html=True)
+            st.markdown("")
+            with st.spinner("⏳ Analizando cartera de alquilados..."):
+                df_alq = procesar_alquilados(df_raw, tipo_filtro, precios_usuario)
+            if df_alq.empty:
+                st.warning("No se pudo analizar ningún inmueble.")
+            else:
+                c1, c2, c3 = st.columns(3)
+                max_anios = c1.slider("Años máximos hasta que quede libre", 1, 15, 15)
+                min_desc  = c2.slider("Descuento mínimo vs mercado (%)", 0, 60, 0)
+                solo_ok   = c3.checkbox("Solo estado OK", value=False)
+                d = df_alq.copy()
+                d = d[(d["Años hasta libre"].isna() & (max_anios >= 15)) | (d["Años hasta libre"] <= max_anios)]
+                d = d[(d["Descuento vs mercado (%)"].fillna(-999) >= min_desc) | (min_desc == 0)]
+                if solo_ok: d = d[d["Estado análisis"] == "OK"]
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Inmuebles analizados", len(df_alq))
+                m2.metric("Estado OK", int((df_alq["Estado análisis"] == "OK").sum()))
+                m3.metric("Para revisar", int(df_alq["Estado análisis"].str.startswith("REVISAR").sum()))
+                m4.metric("Sin precio", int((df_alq["Estado análisis"] == "SIN PRECIO DE MERCADO").sum()))
+                st.caption("Descuento y ROI se calculan sobre el valor del piso LIBRE (sin inquilino), sin restar costes: los pone el inversor. "
+                           "La renta actual es solo informativa. Los contratos con fecha 2060 o posterior se tratan como indefinidos.")
+                cols_vista = [c for c in d.columns if c not in ("🔗 Catastro", "Enlace", "Ref. Catastral", "Origen precio")]
+                st.dataframe(d[cols_vista].head(top_n), use_container_width=True, height=520)
+                st.subheader("📥 Exportar resultados")
+                cols_export = [c for c in d.columns if c != "🔗 Catastro"]
+                output = BytesIO()
+                with pd.ExcelWriter(output, engine="openpyxl") as writer:
+                    d[cols_export].to_excel(writer, index=False, sheet_name="Alquilados")
+                st.download_button(
+                    "📥 Descargar Excel alquilados",
+                    output.getvalue(),
+                    "okupro_v9_alquilados.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+
         else:
             # ── MODO ESTÁNDAR (Pisos Okupados) ────────────────────────────────
             st.markdown(
@@ -2612,6 +3262,12 @@ if archivo is not None:
             if len(df_res) == 0:
                 st.warning("⚠️ No se encontraron inmuebles con los filtros seleccionados.")
                 st.stop()
+
+            if detectar_cdr(df_raw):
+                st.caption("📄 Cesión de remate detectada: el 'precio' es la valoración CdR. Se compara con el mercado y se añade el aviso de cargas/ocupación.")
+                if "Aviso Catastro" in df_res.columns:
+                    df_res["Aviso Catastro"] = df_res["Aviso Catastro"].fillna("").astype(str).apply(
+                        lambda x: (x + " | " if x.strip() else "") + AVISO_CDR)
 
             # Filtros de alerta
             df_filtrado = df_res.copy()
