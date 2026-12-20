@@ -1959,6 +1959,10 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 estado = "REVISAR (Catastro)"
                 recomendacion = "⚠️ Catastro no cuadra con el Excel: revisar antes de ofertar. " + recomendacion
                 score = min(score, 30.0)
+            elif "no corresponde a" in aviso_cat:
+                estado = "REVISAR (CP/municipio)"
+                recomendacion = "⚠️ El código postal no es del municipio indicado: puede estar mal el CP o el municipio, y el precio de mercado cambiaría. " + recomendacion
+                score = min(score, 50.0)
             elif precio_mercado_total and precio_orig / precio_mercado_total < 0.30:
                 estado = "REVISAR (precio anómalo)"
                 recomendacion = ("⚠️ Precio de venta inferior al 30 % del mercado: verificar si es nuda propiedad, cuota parcial, "
