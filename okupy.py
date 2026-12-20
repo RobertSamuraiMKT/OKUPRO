@@ -2298,20 +2298,21 @@ comunidad_mensual = st.sidebar.number_input("Comunidad mensual (€)", 0, 500, 6
 seguro_anual      = st.sidebar.number_input("Seguro anual (€)", 0, 2000, 0)
 incluir_desahucio = st.sidebar.checkbox("Incluir coste de desahucio", value=False)
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("⚖️ Pesos del Score OKUPRO")
-st.sidebar.caption("Solo para carteras estándar. Deben sumar 1.0")
-w_roi     = st.sidebar.slider("Peso ROI Flip",          0.0, 1.0, 0.30, 0.05)
-w_alq     = st.sidebar.slider("Peso Rent. alquiler",    0.0, 1.0, 0.25, 0.05)
-w_mercado = st.sidebar.slider("Peso precio vs mercado", 0.0, 1.0, 0.20, 0.05)
-w_riesgo  = st.sidebar.slider("Peso zona de riesgo",    0.0, 1.0, 0.25, 0.05)
+adv = st.sidebar.expander("🔧 Opciones avanzadas (ya vienen predefinidas)", expanded=False)
+adv.markdown("---")
+adv.subheader("⚖️ Pesos del Score OKUPRO")
+adv.caption("Solo para carteras estándar. Deben sumar 1.0")
+w_roi     = adv.slider("Peso ROI Flip",          0.0, 1.0, 0.30, 0.05)
+w_alq     = adv.slider("Peso Rent. alquiler",    0.0, 1.0, 0.25, 0.05)
+w_mercado = adv.slider("Peso precio vs mercado", 0.0, 1.0, 0.20, 0.05)
+w_riesgo  = adv.slider("Peso zona de riesgo",    0.0, 1.0, 0.25, 0.05)
 total_w = round(w_roi + w_alq + w_mercado + w_riesgo, 2)
 if abs(total_w - 1.0) > 0.01:
-    st.sidebar.warning(f"⚠️ Los pesos suman {total_w:.2f} — deberían sumar 1.0")
+    adv.warning(f"⚠️ Los pesos suman {total_w:.2f} — deberían sumar 1.0")
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("📊 Precios de mercado personalizados")
-archivo_precios = st.sidebar.file_uploader("Excel con precios (opcional)", type=["xlsx","xls"],
+adv.markdown("---")
+adv.subheader("📊 Precios de mercado personalizados")
+archivo_precios = adv.file_uploader("Excel con precios (opcional)", type=["xlsx","xls"],
                                             help="Columnas: Municipio, PrecioVenta (€/m²), PrecioAlquiler (€/m²)")
 precios_usuario = None
 if archivo_precios:
@@ -2321,16 +2322,16 @@ if archivo_precios:
         for _, r in df_precios.iterrows():
             mun = str(r.iloc[0]).strip()
             precios_usuario[mun] = {"venta": float(r.iloc[1]), "alquiler": float(r.iloc[2])}
-        st.sidebar.success(f"✅ {len(precios_usuario)} municipios cargados")
+        adv.success(f"✅ {len(precios_usuario)} municipios cargados")
     except Exception as e:
-        st.sidebar.error(f"Error: {e}")
+        adv.error(f"Error: {e}")
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("🔍 Filtros de alerta")
-umbral_roi  = st.sidebar.slider("ROI Flip mínimo (%)", 0, 80, 0)
-umbral_rent = st.sidebar.slider("Rent. bruta mínima (%)", 0, 20, 0)
-solo_riesgo_bajo = st.sidebar.checkbox("Solo riesgo BAJO")
-solo_revisar     = st.sidebar.checkbox("Solo requieren revisión manual")
+adv.markdown("---")
+adv.subheader("🔍 Filtros de alerta")
+umbral_roi  = adv.slider("ROI Flip mínimo (%)", 0, 80, 0)
+umbral_rent = adv.slider("Rent. bruta mínima (%)", 0, 20, 0)
+solo_riesgo_bajo = adv.checkbox("Solo riesgo BAJO")
+solo_revisar     = adv.checkbox("Solo requieren revisión manual")
 
 # ─── 12. HEADER ───────────────────────────────────────────────────────────────
 st.title("🏠 OKUPRO v9.0")
