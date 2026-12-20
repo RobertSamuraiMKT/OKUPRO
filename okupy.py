@@ -1241,13 +1241,37 @@ FACTOR_SIN_CP = {
 
 
 # ─── 1c. CATASTRO: dirección, CP y uso a partir de la referencia catastral ────
+CAT_STATE = {"deadline": 0.0, "skipped": 0}
+
+def iniciar_catastro(segundos=900):
+    """Cada análisis dispone de un tiempo máximo para consultar el Catastro; lo que no llega se valora por municipio.
+    Al volver a subir el archivo, lo ya consultado está guardado y se avanza más."""
+    CAT_STATE["deadline"] = time.time() + segundos
+    CAT_STATE["skipped"] = 0
+
+def catastro_disponible():
+    if time.time() > CAT_STATE["deadline"]:
+        CAT_STATE["skipped"] += 1
+        return False
+    return True
+
+def aviso_catastro_agotado():
+    if CAT_STATE["skipped"] > 0:
+        st.warning(f"⏱️ Se agotó el tiempo de consulta al Catastro: {CAT_STATE['skipped']} consultas se saltaron y esas filas "
+                   f"se valoran por municipio. Vuelve a subir el mismo archivo para completar el resto (lo ya consultado queda guardado).")
+
+def _cp_txt(cp):
+    t = str(cp if cp is not None else "").strip()
+    if t.endswith(".0"): t = t[:-2]
+    return t.zfill(5) if t.isdigit() else ""
+
 CATASTRO_URL = ("https://ovc.catastro.meh.es/ovcservweb/OVCSWLocalizacionRC/"
                 "OVCCallejero.asmx/Consulta_DNPRC")
 
 @st.cache_data(ttl=60*60*24*30, show_spinner=False)
 def _catastro_raw(rc):
     """Consulta pública y gratuita de la Sede del Catastro. Lanza excepción si falla (no se cachea)."""
-    r = requests.get(CATASTRO_URL, params={"Provincia": "", "Municipio": "", "RC": rc}, timeout=10)
+    r = requests.get(CATASTRO_URL, params={"Provincia": "", "Municipio": "", "RC": rc}, timeout=8)
     r.raise_for_status()
     time.sleep(0.3)  # cortesía con el servicio
     return r.text
@@ -1256,6 +1280,8 @@ def consultar_catastro(ref):
     """Devuelve {'cp','direccion','uso','superficie','anio','varios'} o {} si no hay dato."""
     ref = re.sub(r"\s+", "", str(ref or "")).upper()
     if len(ref) < 14 or ref in ("NAN", "NONE"):
+        return {}
+    if not catastro_disponible():
         return {}
     try:
         txt = _catastro_raw(ref)
@@ -1282,7 +1308,7 @@ CATASTRO_COORD_URL = "https://ovc.catastro.meh.es/ovcservweb/OVCSWLocalizacionRC
 @st.cache_data(ttl=60*60*24*30, show_spinner=False)
 def _catastro_coord_raw(lat, lon):
     """Catastro: referencia catastral de la parcela que contiene la coordenada (WGS84)."""
-    r = requests.get(CATASTRO_COORD_URL, params={"SRS": "EPSG:4326", "Coordenada_X": lon, "Coordenada_Y": lat}, timeout=10)
+    r = requests.get(CATASTRO_COORD_URL, params={"SRS": "EPSG:4326", "Coordenada_X": lon, "Coordenada_Y": lat}, timeout=8)
     r.raise_for_status()
     time.sleep(0.3)
     return r.text
@@ -1296,17 +1322,23 @@ def cp_desde_coordenadas(lat, lon):
         return ""
     if not (27 < lat < 44.5 and -19 < lon < 5):          # fuera de España
         return ""
-    try:
-        root = ET.fromstring(re.sub(r' xmlns="[^"]+"', "", _catastro_coord_raw(lat, lon), count=1))
-        pc1 = next(root.iter("pc1"), None); pc2 = next(root.iter("pc2"), None)
-        if pc1 is None or pc2 is None or not pc1.text or not pc2.text:
+    d = 0.00012                                          # ~13 m: si la coordenada cae en la calle, se prueba alrededor
+    for dlat, dlon in ((0, 0), (d, 0), (-d, 0), (0, d), (0, -d)):
+        if not catastro_disponible():
             return ""
-        rc = (pc1.text.strip() + pc2.text.strip())
-        cat = consultar_catastro(rc)
-        cp = (cat or {}).get("cp", "")
-        return cp.zfill(5) if str(cp).isdigit() else ""
-    except Exception:
-        return ""
+        try:
+            la = round(lat + dlat, 6); lo = round(lon + dlon, 6)
+            root = ET.fromstring(re.sub(r' xmlns="[^"]+"', "", _catastro_coord_raw(la, lo), count=1))
+            pc1 = next(root.iter("pc1"), None); pc2 = next(root.iter("pc2"), None)
+            if pc1 is None or pc2 is None or not pc1.text or not pc2.text:
+                continue
+            cat = consultar_catastro(pc1.text.strip() + pc2.text.strip())
+            cp = (cat or {}).get("cp", "")
+            if str(cp).isdigit():
+                return cp.zfill(5)
+        except Exception:
+            continue
+    return ""
 
 def encontrar_columnas_coord(df):
     """Columnas de latitud y longitud (nombres exactos, para no confundirlas con otras)."""
@@ -1941,7 +1973,10 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
         return pd.DataFrame()
 
     resultados = []
-    for _, row in df.iterrows():
+    iniciar_catastro()
+    _bar = st.progress(0.0, text="Analizando…"); _n = max(len(df), 1)
+    for _i, (_, row) in enumerate(df.iterrows()):
+        if _i % 5 == 0: _bar.progress(min(_i / _n, 1.0), text=f"Analizando fila {_i} de {_n}")
         try:
             municipio   = str(row.get(col_mun, "")).strip()
             precio_orig = float(row.get(col_pre, 0)) if pd.notna(row.get(col_pre)) else 0
@@ -1991,6 +2026,8 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
             if tipo_filtro == "Solo pisos" and tipo != "PISO": continue
             if tipo_filtro == "Solo casas" and tipo != "CASA": continue
 
+            if superficie > 150 and tipo == "PISO":
+                aviso_cat = (aviso_cat + " " if aviso_cat else "") + "ℹ️ Piso de más de 150 m²: confirmar superficie"
             precio_oferta  = calcular_precio_ofertado(precio_orig)
             descuento_pct  = round(calcular_descuento(precio_orig) * 100, 1)
 
@@ -2055,11 +2092,11 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 estado = "REVISAR (CP/municipio)"
                 recomendacion = "⚠️ El código postal no es del municipio indicado: puede estar mal el CP o el municipio, y el precio de mercado cambiaría. " + recomendacion
                 score = min(score, 50.0)
-            elif precio_mercado_total and precio_orig / precio_mercado_total < 0.30:
+            elif precio_mercado_total and precio_orig / precio_mercado_total < 0.40:
                 estado = "REVISAR (precio anómalo)"
-                recomendacion = ("⚠️ Precio de venta inferior al 30 % del mercado: verificar si es nuda propiedad, cuota parcial, "
+                recomendacion = ("⚠️ Precio de venta inferior al 40 % del mercado: verificar si es nuda propiedad, cuota parcial, "
                                  "cargas, garaje/trastero o error del Excel antes de ofertar. " + recomendacion)
-                aviso_cat = (aviso_cat + " " if aviso_cat else "") + "⚠️ Precio < 30 % del valor de mercado"
+                aviso_cat = (aviso_cat + " " if aviso_cat else "") + "⚠️ Precio < 40 % del valor de mercado"
                 score = min(score, 50.0)
             else:
                 estado = "OK"
@@ -2087,7 +2124,7 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
                 "Origen precio": origen_precio,
                 "Estado análisis": estado,
                 "Aviso Catastro": aviso_cat,
-                "CP": cp,
+                "CP": _cp_txt(cp),
                 "ROI Flip (%)": nan if sin_cifras else round(roi_flip * 100, 1),
                 "Rent. bruta (%)": nan if sin_cifras else round(rent_bruta * 100, 1),
                 "Cashflow mensual (€)": nan if sin_cifras else cf["cashflow_mensual"],
@@ -2107,6 +2144,7 @@ def procesar_excel(df, tipo_filtro, precios_usuario, vuln_dict,
         except:
             continue
 
+    _bar.empty(); aviso_catastro_agotado()
     df_res = pd.DataFrame(resultados)
     if len(df_res) > 0:
         df_res = df_res.sort_values("Score OKUPRO", ascending=False).reset_index(drop=True)
@@ -2293,14 +2331,17 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
                 n_catastro_previstas += 1
     usar_cat = USAR_CATASTRO and n_catastro_previstas <= 2500
     if USAR_CATASTRO and not usar_cat:
-        st.info(f"ℹ️ {n_catastro_previstas:,} garantías necesitarían consulta al Catastro: elige una provincia "
+        st.warning(f"⚠️ {n_catastro_previstas:,} garantías necesitarían consulta al Catastro: elige una provincia "
                 f"(p. ej. Barcelona) para valorarlas a mercado. Mientras tanto se usa la tasación del fondo.")
 
     grupos = d.groupby(col_id, sort=False) if col_id else [(i, d.iloc[[k]]) for k, i in enumerate(d.index)]
     resultados = []
     n_sin_tasacion = 0
+    iniciar_catastro()
+    _bar = st.progress(0.0, text="Analizando…"); _n = max(d[col_id].nunique() if col_id else len(d), 1)
 
-    for dossier, g in grupos:
+    for _i, (dossier, g) in enumerate(grupos):
+        if _i % 5 == 0: _bar.progress(min(_i / _n, 1.0), text=f"Analizando préstamo {_i} de {_n}")
         try:
             first = g.iloc[0]
             deuda = _num(first.get(col_deuda))
@@ -2340,10 +2381,12 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
                         if _c.endswith(".0"): _c = _c[:-2]
                         cp_i = _c.zfill(5) if _c.isdigit() else ""
                     ref_i = str(r.get(col_ref_cat, "")).strip() if col_ref_cat else ""
-                    if usar_cat and not cp_i and col_lat and col_lon and mun_i:
+                    if usar_cat and not cp_i and col_lat and col_lon:
                         _cc = cp_desde_coordenadas(r.get(col_lat), r.get(col_lon))
                         if _cc and not cp_no_coincide(_cc, mun_i):
                             cp_i = _cc
+                            if not mun_i and CP_MUNICIPIOS_CAT.get(_cc):
+                                mun_i = CP_MUNICIPIOS_CAT[_cc][0]; muns[-1] = mun_i
                     if usar_cat and len(ref_i) >= 14:
                         cat = consultar_catastro(ref_i)
                         if cat:
@@ -2376,7 +2419,9 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
                     "Tipo activo": ", ".join(sorted(t for t in tipos if t and t != "nan")) or "Desconocido",
                     "Nº garantías": n_gar, "Deuda OPB (€)": round(deuda, 0) if deuda > 0 else float("nan"),
                     "Fuente del valor": "Sin valor de referencia",
-                    "Aviso": "Sin m² ni tasación: no se puede comparar con el mercado. Pedir superficie o tasación al servicer.",
+                    "Aviso": ("No residencial (nave, local, suelo, edificio…): OKUPRO compara viviendas con el mercado; este activo no se valora."
+                              if tipos and all(t in ("Other", "nan", "") for t in tipos) else
+                              "Sin m² ni tasación: no se puede comparar con el mercado. Pedir superficie o tasación al servicer."),
                     "Recom. fase": "ℹ️ Sin datos para valorar", "_solo": True, "_sd": True})
                 continue
             if valor_ref <= 0:
@@ -2450,7 +2495,11 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
             else:                 nivel_ltv = "🔴 Crítico"
 
             fase_legible = EMOJI_FASE.get(fase, fase.replace("_", " ").title() if fase else "Desconocida")
-            if not fase:                        recom_fase = "ℹ️ Fase judicial no informada por el servicer"
+            _vencida = bool(fechas) and max(fechas) < pd.Timestamp.today().normalize()
+            if _vencida and "subasta" in fase:
+                fase_legible = "⏰ Subasta vencida (verificar estado)"
+            if _vencida and "subasta" in fase:  recom_fase = "⏰ Fecha de subasta pasada: preguntar al servicer si sigue vigente"
+            elif not fase:                      recom_fase = "ℹ️ Fase judicial no informada por el servicer"
             elif SCORE_FASE.get(fase, 0) >= 80: recom_fase = "⚡ ACTUAR URGENTE — Subasta próxima"
             elif SCORE_FASE.get(fase, 0) >= 60: recom_fase = "⚠️ Proceso avanzado — Monitorizar"
             elif SCORE_FASE.get(fase, 0) >= 30: recom_fase = "📋 Proceso en curso — Tiempo disponible"
@@ -2458,6 +2507,10 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
 
             reclam = _num(first.get(col_reclam)) if col_reclam else 0
             score = calcular_score_npl(deuda, valor_ref, reclam, precio_obj, fase)
+            if not solo and not sin_deuda:
+                # desempate: el score base se satura en 100; se suma el descuento de la vivienda y se restan cargas/riesgo
+                score = max(0.0, min(100.0, round(score * 0.85 + min(max(desc_viv, 0), 60) / 60 * 15
+                                                  - (5 if post > 0 else 0) - (5 if deuda > valor_ref else 0), 1)))
             if segundo_rango:
                 score = min(score, 50.0)
             if deuda > 0 and deuda / valor_ref < 0.10 and not solo:
@@ -2465,6 +2518,11 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
             if solo:
                 score = round(min(100.0, max(0.0, desc_real / 60 * 100)), 1)   # solo cuenta el descuento frente a mercado
                 avisos.append("Solo precio de venta del crédito (deuda no informada): sin métricas financieras")
+            subasta_vencida = bool(fechas) and max(fechas) < pd.Timestamp.today().normalize()
+            if subasta_vencida:
+                score = min(score, 50.0)          # fecha pasada: no es una oportunidad inmediata, hay que verificar el estado
+            if n_val == 0 and not solo and not sin_deuda:
+                avisos.append("ROI orientativo: el valor es la tasación del fondo, sin contrastar con el mercado")
             if sin_deuda:
                 score = 0.0                                   # sin deuda no hay puntuación financiera; se ordena al final
             elif score < min_score:
@@ -2532,6 +2590,7 @@ def procesar_npl(df, fondos_sel, fases_sel, min_score, max_ltv, tipo_filtro_npl,
         except Exception:
             continue
 
+    _bar.empty(); aviso_catastro_agotado()
     if n_sin_tasacion > 0:
         st.info(f"ℹ️ {n_sin_tasacion} préstamos no tienen m² ni tasación: aparecen al final sin valorar "
                 f"(piden superficie o tasación al servicer).")
@@ -2586,7 +2645,10 @@ def procesar_alquilados(df, tipo_filtro, precios_usuario):
 
     hoy = pd.Timestamp.today().normalize()
     filas = []
-    for _, row in df.iterrows():
+    iniciar_catastro()
+    _bar = st.progress(0.0, text="Analizando…"); _n = max(len(df), 1)
+    for _i, (_, row) in enumerate(df.iterrows()):
+        if _i % 5 == 0: _bar.progress(min(_i / _n, 1.0), text=f"Analizando fila {_i} de {_n}")
         try:
             municipio = str(row.get(col_mun, "")).strip()
             pvp = float(row.get(col_pre)) if pd.notna(row.get(col_pre)) else 0
@@ -2670,8 +2732,11 @@ def procesar_alquilados(df, tipo_filtro, precios_usuario):
                 estado = "REVISAR (superficie anómala)"; aviso += " ⚠️ Superficie > 1.000 m²"
             elif "no corresponde a" in aviso:
                 estado = "REVISAR (CP/municipio)"
-            elif pvp / valor_libre < 0.30:
-                estado = "REVISAR (precio anómalo)"; aviso += " ⚠️ Precio < 30 % del valor de mercado"
+            elif pvp / valor_libre < 0.40:
+                estado = "REVISAR (precio anómalo)"; aviso += " ⚠️ Precio < 40 % del valor de mercado"
+            elif pvp / valor_libre < 0.50:
+                estado = "REVISAR (descuento excepcional)"
+                aviso += " ⚠️ Descuento > 50 % frente a mercado: verificar contrato (ILP/prórroga), estado, cargas y deuda de comunidad antes de enviar"
             else:
                 estado = "OK"
 
@@ -2693,7 +2758,7 @@ def procesar_alquilados(df, tipo_filtro, precios_usuario):
                 "Estado análisis": estado,
                 "ID": str(row.get(col_id, "")) if col_id else "",
                 "Municipio": municipio,
-                "CP": cp,
+                "CP": _cp_txt(cp),
                 "Dirección": direccion,
                 "Tipo": tipo,
                 "Superficie (m²)": sup,
@@ -2719,6 +2784,7 @@ def procesar_alquilados(df, tipo_filtro, precios_usuario):
             })
         except Exception:
             continue
+    _bar.empty(); aviso_catastro_agotado()
     out = pd.DataFrame(filas)
     if not out.empty:
         out = out.sort_values("Score", ascending=False).reset_index(drop=True)
@@ -2934,6 +3000,17 @@ if archivo is not None:
             modo_npl, modo_alq = True, False
         elif tipo_cartera == "Alquilados":
             modo_npl, modo_alq = False, True
+
+        if not modo_npl:
+            _cp_prov = next((c for c in df_raw.columns if str(c).strip().lower() in ("provincia", "province", "provinc")), None)
+            if _cp_prov is not None:
+                _provs = sorted({str(x).strip() for x in df_raw[_cp_prov].dropna() if str(x).strip() and str(x).strip().lower() != "nan"})
+                _cat = [x for x in _provs if x.lower() in ("barcelona", "girona", "gerona", "lleida", "lérida", "lerida", "tarragona")]
+                _sel = st.multiselect("📍 Provincias a analizar", _provs, default=_cat or _provs,
+                                      help="Cataluña viene marcada por defecto. Menos filas = menos consultas al Catastro y análisis más rápido.")
+                if _sel and len(_sel) < len(_provs):
+                    df_raw = df_raw[df_raw[_cp_prov].astype(str).str.strip().isin(_sel)].copy()
+                    st.caption(f"📍 Analizando {len(df_raw):,} filas de {', '.join(_sel)}")
 
         if modo_npl:
             st.markdown(
